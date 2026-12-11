@@ -140,7 +140,7 @@ mod writers;
 
 pub use host::{
     alt_enter, ask_display_mode, display_mode_status, on_every_report, on_failure, on_frame_thread,
-    on_report, on_window_input, window_input,
+    on_report, on_window_input, settles_message, window_input,
 };
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;

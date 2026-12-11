@@ -70,10 +70,40 @@ pub struct Summary {
     /// Wall-clock times (ms since the epoch) from the log's own timestamps:
     /// the first line, the warm manifest's load, the hold's release and the
     /// first present window. A log without timestamps has none.
+    /// Per report window (5 s): ms per frame the submitting thread waited for the card in settles.
+    pub settle_waits_ms: Vec<f64>,
+    /// The last `host pipelines: all made` line: totals since the start.
+    pub drained: Option<Drained>,
     pub started_ms: Option<i64>,
     pub manifest_loaded_ms: Option<i64>,
     pub hold_released_ms: Option<i64>,
     pub first_present_ms: Option<i64>,
+}
+
+/// What the runtime says when its pipeline workers run out of work (`pipeline/make.rs` `say_drained`): counts and
+/// seconds summed over the workers since the start, so more than the wall time when workers ran together.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Drained {
+    pub made: u64,
+    pub loaded: u64,
+    pub manifest_skipped: u64,
+    pub translating_s: u64,
+    pub waiting_for_translations_s: u64,
+    pub workers_making_s: u64,
+    pub workers_waiting_s: u64,
+}
+
+fn drained(line: &str) -> Option<Drained> {
+    line.contains("host pipelines: all made").then_some(())?;
+    Some(Drained {
+        made: field(line, "made")?,
+        loaded: field(line, "loaded")?,
+        manifest_skipped: field(line, "manifest_skipped")?,
+        translating_s: field(line, "translating_s")?,
+        waiting_for_translations_s: field(line, "waiting_for_translations_s")?,
+        workers_making_s: field(line, "workers_making_s")?,
+        workers_waiting_s: field(line, "workers_waiting_s")?,
+    })
 }
 
 /// Milliseconds since the epoch of the `YYYY-MM-DDTHH:MM:SS[.fraction]Z`
@@ -128,6 +158,14 @@ fn field(line: &str, key: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+/// The ms per frame the submitting thread waited for the card, from the runtime's `settles:` line
+/// (`soprano_gpu::settles_message`). Not-finite figures (a report over no frames) are refused.
+fn settle_wait(line: &str) -> Option<f64> {
+    let rest = line.split_once("settles: per frame the submitting thread waited ")?.1;
+    let ms: f64 = rest.split_whitespace().next()?.parse().ok()?;
+    ms.is_finite().then_some(ms)
+}
+
 fn window(line: &str) -> Option<Window> {
     let rest = line.split_once("times between presents over ")?.1;
     let (frames, rest) = rest.split_once(" frames")?;
@@ -153,6 +191,10 @@ pub fn summarize(text: &str) -> Summary {
         if let Some(w) = window(&line) {
             s.windows.push(w);
             s.first_present_ms = s.first_present_ms.or(at);
+        } else if let Some(d) = drained(&line) {
+            s.drained = Some(d);
+        } else if let Some(ms) = settle_wait(&line) {
+            s.settle_waits_ms.push(ms);
         } else if line.contains("host pipeline workers: started") {
             s.workers = field(&line, "workers").zip(field(&line, "while_held"));
         } else if line.contains("the title's render phases are built") {
@@ -184,6 +226,13 @@ impl Summary {
     pub fn typical_interval_ms(&self) -> Option<f64> {
         let frames = self.frames();
         (frames > 0).then(|| self.windows.iter().map(|w| w.median * w.frames as f64).sum::<f64>() / frames as f64)
+    }
+
+    /// Mean and largest of the report windows' per-frame settle waits, ms. A window is five
+    /// seconds, so the mean is of windows, not weighted by frames.
+    pub fn settle_wait_ms(&self) -> Option<(f64, f64)> {
+        let w = &self.settle_waits_ms;
+        (!w.is_empty()).then(|| (w.iter().sum::<f64>() / w.len() as f64, w.iter().copied().fold(0.0, f64::max)))
     }
 
     pub fn worst_p99_ms(&self) -> Option<f64> {
@@ -226,6 +275,13 @@ impl fmt::Display for Report<'_> {
             }
             None => writeln!(f, "title presents: none in this log (info level, 'times between presents' lines)")?,
         }
+        if let Some((mean, worst)) = s.settle_wait_ms() {
+            writeln!(
+                f,
+                "submitting thread waiting for the card in settles: {mean:.2} ms per frame (mean of {} windows), worst window {worst:.2} ms per frame; CPU time spent waiting, not a GPU-idle figure",
+                s.settle_waits_ms.len()
+            )?;
+        }
         match s.workers {
             Some((w, h)) => writeln!(f, "pipeline workers: {w} steady, {h} while held")?,
             None => writeln!(f, "pipeline workers: not in this log")?,
@@ -233,6 +289,18 @@ impl fmt::Display for Report<'_> {
         match s.manifest_entries {
             Some(n) => writeln!(f, "warm manifest: {n} entries loaded")?,
             None => writeln!(f, "warm manifest: none loaded (a cold start, or the manifest was off or rejected)")?,
+        }
+        if let Some(d) = s.drained {
+            writeln!(
+                f,
+                "pipelines at the last drain: {} made, {} loaded from blobs, {} skipped by the manifest",
+                d.made, d.loaded, d.manifest_skipped
+            )?;
+            writeln!(
+                f,
+                "  worker seconds (summed over workers, not wall time): making {} (translation {} of them, plus the host's description and driver compile), waiting for work {}, waiting on another thread's translation {}",
+                d.workers_making_s, d.translating_s, d.workers_waiting_s, d.waiting_for_translations_s
+            )?;
         }
         if let Some(ms) = s.render_phases_ms {
             writeln!(
@@ -354,6 +422,41 @@ mod tests {
         assert!(text.contains("start to first present window: 80.2 s"), "{text}");
         let untimed = summarize("INFO x: pipelines: every queued one is made, the title gets its input made=9");
         assert!(!Report { kind: Kind::Game, summary: &untimed }.to_string().contains("start to hold"));
+    }
+
+    #[test]
+    fn the_runtimes_own_settle_line_is_read() {
+        let line = |ms: [f64; 7]| format!("2026-12-12T10:00:05Z  INFO soprano_gpu::host: {}", soprano_gpu::settles_message(&ms));
+        let log = [
+            line([0.5, 0.25, 0.0, 0.5, 0.0, 0.75, 0.0]),
+            line([0.0; 7]),
+            line([2.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+        ]
+        .join("
+");
+        let s = summarize(&log);
+        assert_eq!(s.settle_waits_ms, vec![2.0, 0.0, 3.0]);
+        let (mean, worst) = s.settle_wait_ms().unwrap();
+        assert!((mean - 5.0 / 3.0).abs() < 1e-9 && worst == 3.0);
+        let text = Report { kind: Kind::Game, summary: &s }.to_string();
+        assert!(text.contains("not a GPU-idle figure"), "{text}");
+        // A report over no frames prints a non-finite figure: refused, not averaged in.
+        assert_eq!(summarize(&line([f64::NAN; 7])).settle_waits_ms, Vec::<f64>::new());
+        assert_eq!(settle_wait("INFO other: settles: nothing to see"), None);
+    }
+
+    #[test]
+    fn the_drain_line_separates_translation_from_making() {
+        let log = "INFO soprano_gpu::pipeline::make: host pipelines: all made made=900 loaded=100 made_by_title_threads=3                    not_made_blob_on_disk=50 manifest_skipped=40 lasting_waits_kept=0 resident_gb=3.2 workers_waiting_s=7                    workers_making_s=120 translating_s=30 waiting_for_translations_s=2
+                   INFO soprano_gpu::pipeline::make: host pipelines: all made made=2000 loaded=300 made_by_title_threads=5                    not_made_blob_on_disk=90 manifest_skipped=80 lasting_waits_kept=0 resident_gb=3.9 workers_waiting_s=9                    workers_making_s=400 translating_s=95 waiting_for_translations_s=4";
+        let s = summarize(log);
+        let d = s.drained.expect("the last drain line");
+        assert_eq!((d.made, d.loaded, d.manifest_skipped), (2000, 300, 80), "totals are the last line's");
+        assert_eq!((d.translating_s, d.workers_making_s, d.workers_waiting_s, d.waiting_for_translations_s), (95, 400, 9, 4));
+        let text = Report { kind: Kind::RuntimeOnly, summary: &s }.to_string();
+        assert!(text.contains("2000 made, 300 loaded from blobs, 80 skipped by the manifest"), "{text}");
+        assert!(text.contains("not wall time"), "{text}");
+        assert_eq!(summarize("INFO x: host pipelines: all made made=1").drained, None, "a short line is refused");
     }
 
     #[test]

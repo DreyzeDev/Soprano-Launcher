@@ -2015,7 +2015,10 @@ static PEAK: AtomicU64 = AtomicU64::new(0);
 fn say_drained() {
     use super::blobs::{LOADED, MADE};
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
-        tracing::debug!(
+        // Info, not debug: the one line that separates the time spent translating from the time spent making
+        // (driver included), and says how many pipelines the warm manifest and the blobs saved, once per
+        // drained batch. Every figure is a counter that runs in every build; none is summed here.
+        tracing::info!(
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             made_by_title_threads = MADE_HERE.load(Ordering::Relaxed),

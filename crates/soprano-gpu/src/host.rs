@@ -6138,6 +6138,18 @@ fn relay_hand_back(back: &[Declared]) {
     }
 }
 
+/// The log line of the time the submitting thread waited for the card in settles, per frame, in ms: the total
+/// and by what settled ([`Host::settle`]'s reasons, in the order synchronous submission or present, memory value,
+/// title memory changed under shader writes, title memory read, a step of ours, lists in the air, blocking fence
+/// wait). `soprano bench-report` reads this line; the test in `apps/soprano` builds it with this function.
+pub fn settles_message(by_reason: &[f64; 7]) -> String {
+    let total: f64 = by_reason.iter().sum();
+    format!(
+        "settles: per frame the submitting thread waited {total:.2} ms for the card; by what it settled: a synchronous          submission or present {:.2}, a wait for a memory value {:.2}, title memory changed under shader writes {:.2},          title memory read {:.2}, a step of ours {:.2}, lists in the air {:.2}, a blocking fence wait {:.2}",
+        by_reason[0], by_reason[1], by_reason[2], by_reason[3], by_reason[4], by_reason[5], by_reason[6],
+    )
+}
+
 /// For the frame-rate line, with [`late`]: what the line of flights did
 /// per frame since the last one.
 fn late_line(frames: f64) {
@@ -6185,17 +6197,11 @@ fn late_line(frames: f64) {
     }
     {
         let w: Vec<f64> = LATE_WAITED.iter().map(|w| w.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames).collect();
-        tracing::debug!(
-            "of the waiting for the card in settles, per frame, by what settled: a synchronous submission or present {:.1} ms, \
-             a wait for a memory value {:.1}, title memory changed under shader writes {:.1}, \
-             title memory read {:.1}, a step of ours {:.1}, lists in the air {:.1}, a blocking fence wait {:.1}",
-            w[WHY_SYNC],
-            w[WHY_VALUE],
-            w[WHY_STALE],
-            w[WHY_READ],
-            w[WHY_RUN],
-            w[WHY_MOST],
-            w[WHY_FENCE],
+        // At info level, so that a release build's log says how long the submitting thread stood waiting
+        // for the card (the counters run in every build; this reads them once a report).
+        tracing::info!(
+            "{}",
+            settles_message(&[w[WHY_SYNC], w[WHY_VALUE], w[WHY_STALE], w[WHY_READ], w[WHY_RUN], w[WHY_MOST], w[WHY_FENCE]])
         );
     }
     #[cfg(feature = "diagnostics")]
