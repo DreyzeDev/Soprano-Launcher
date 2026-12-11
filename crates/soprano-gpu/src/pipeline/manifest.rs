@@ -52,13 +52,11 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 51] = [
+const RUNTIME_ONLY: [&str; 64] = [
     // Post-process SDK locations and options (`dlss`, `streamline`, `ffx`,
     // `xess`, `xefg`), the overlay, tearing, controller and streaming-cache
     // settings: each is read only by those modules, never while a title
-    // pipeline is translated or described (issue #572). `SOPRANO_UPSCALER` and
-    // `SOPRANO_UPSCALER_SCALE` stay in the identity: `off` unhooks the title's
-    // own upscaler and the scale is not proven pipeline-neutral.
+    // pipeline is translated or described (issue #572).
     "SOPRANO_DLSS_PRESET",
     "SOPRANO_DLSS_INT8",
     "SOPRANO_DLSS_INT8_DIR",
@@ -77,6 +75,27 @@ const RUNTIME_ONLY: [&str; 51] = [
     "SOPRANO_DS_LIGHTBAR",
     "SOPRANO_MNK_BINDINGS",
     "SOPRANO_DSTORAGE_CACHE_GB",
+    // The quick settings that choose what runs (the upscaler and its render
+    // size, frame generation, Reflex, sharpening, texture detail, display
+    // mode, the title's own frame-rate, density and camera fields): they set
+    // fields of the title's settings block or answer to the runtime modules
+    // above, and a blob's name is a hash of the root signature (static
+    // samplers included; `mip_bias` leaves them alone), code and state, which
+    // none of them reaches. The ones that re-translate shaders (screen
+    // effects), the resolution, HDR and Ray Reconstruction stay counted.
+    "SOPRANO_UPSCALER",
+    "SOPRANO_UPSCALER_SCALE",
+    "SOPRANO_FRAME_GENERATOR",
+    "SOPRANO_FRAME_GENERATION",
+    "SOPRANO_REFLEX",
+    "SOPRANO_SHARPENER",
+    "SOPRANO_SHARPENING",
+    "SOPRANO_TEXTURE_DETAIL",
+    "SOPRANO_FIRST_PERSON",
+    "SOPRANO_DISPLAY_MODE",
+    "SOPRANO_FRAME_RATE",
+    "SOPRANO_TRAFFIC_DENSITY",
+    "SOPRANO_CROWD_DENSITY",
     // Thread counts and scheduling: when, and on which thread, a pipeline is
     // made (`pipeline::make`, `subrender`), never what it is made from.
     "SOPRANO_PIPELINE_WORKERS",
@@ -686,7 +705,7 @@ mod tests {
             assert!(!affects_blobs(OsStr::new(name)), "{name} discards the manifest");
         }
         // Variables that can change a pipeline stay in the identity.
-        for name in ["SOPRANO_RT", "SOPRANO_ASYNC_COMPUTE", "SOPRANO_SHADER_REPLACE", "SOPRANO_UPSCALER_SCALE", "SOPRANO_UPSCALER"] {
+        for name in ["SOPRANO_RT", "SOPRANO_ASYNC_COMPUTE", "SOPRANO_SHADER_REPLACE"] {
             assert!(affects_blobs(OsStr::new(name)), "{name} must stay in the identity");
         }
     }
@@ -704,6 +723,34 @@ mod tests {
         ];
         for name in scheduling {
             assert!(!affects_blobs(OsStr::new(name)), "{name} discards the manifest");
+        }
+    }
+
+    /// The launcher's quick settings that only choose what the upscaler, the frame generator, the driver
+    /// or the title's own settings block do (`soprano-game` `settings.rs`: targets `Upscaler`,
+    /// `UpscalerScale`, `FrameGenerator`, `FrameGeneration`, `Reflex`, `Sharpener`, `Sharpening`,
+    /// `TextureDetail`, `FirstPerson`, `DisplayMode` and plain fields). A pipeline's blob name is a hash of
+    /// its root signature (static samplers included, which the mip bias leaves alone), code and state, so
+    /// none of them can change it: switching DLSS to FSR must not discard the manifest. The ones that do
+    /// change a translation or a description stay in the identity.
+    #[test]
+    fn quick_settings_that_only_choose_what_runs_keep_the_manifest() {
+        let only_runs = [
+            "SOPRANO_UPSCALER", "SOPRANO_UPSCALER_SCALE", "SOPRANO_FRAME_GENERATOR", "SOPRANO_FRAME_GENERATION",
+            "SOPRANO_REFLEX", "SOPRANO_SHARPENER", "SOPRANO_SHARPENING", "SOPRANO_TEXTURE_DETAIL",
+            "SOPRANO_FIRST_PERSON", "SOPRANO_DISPLAY_MODE", "SOPRANO_FRAME_RATE", "SOPRANO_TRAFFIC_DENSITY",
+            "SOPRANO_CROWD_DENSITY",
+        ];
+        for name in only_runs {
+            assert!(!affects_blobs(OsStr::new(name)), "{name} discards the manifest");
+        }
+        // Screen-effect toggles re-translate shaders; resolution, HDR and Ray Reconstruction may change
+        // targets and formats; the mip bias and the shader folder are description inputs.
+        for name in [
+            "SOPRANO_DEPTH_OF_FIELD", "SOPRANO_VIGNETTE", "SOPRANO_AIM_VIGNETTE", "SOPRANO_DARK_EDGES",
+            "SOPRANO_HEAT_HAZE", "SOPRANO_RESOLUTION", "SOPRANO_HDR", "SOPRANO_RR", "SOPRANO_MIP_BIAS",
+        ] {
+            assert!(affects_blobs(OsStr::new(name)), "{name} must stay in the identity");
         }
     }
 
