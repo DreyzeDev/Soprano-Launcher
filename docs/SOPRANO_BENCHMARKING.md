@@ -1,0 +1,85 @@
+# Benchmarking Soprano
+
+Rule: a number is only quoted with its kind, its conditions and its method.
+If a run was not made, there is no number.
+
+## Kinds
+
+Every report states one of:
+
+- **synthetic**: a constructed workload or a fixture log, not the title;
+- **runtime-only**: the runtime on its own (translation, `prepare-shaders`,
+  pipeline warm-up) without the title playing;
+- **real game**: the title played on the runtime, on a copy you are entitled to run.
+
+`soprano bench-report --kind <synthetic|runtime-only|game>` requires the
+kind and prints it first. The unit tests of the report use synthetic log text;
+they check the arithmetic, not performance.
+
+## What a run gives you
+
+The runtime already records, at info level, in its log (stderr):
+
+- the title's present intervals every few seconds: shortest, median, 95th,
+  99th percentile, longest, and the frame-to-frame change;
+- pipeline worker counts, the warm manifest's size, how long the title was
+  held for pipelines, device removals and compile-guard events.
+
+Capture the log: `cmd /c ".\soprano.exe run <exe> --execute --console series-s 2> run.log"`
+(or the launcher's own log). Then:
+
+```powershell
+.\soprano.exe bench-report run.log --kind game
+```
+
+Live, `SOPRANO_PERF_OVERLAY=1` (or F9) shows the frame rate, the 1% and 0.1%
+low of the last minute, how busy the card and the processors are, and the
+memory of the process and card. `SOPRANO_CARD_TIMES=1` adds per-frame time by
+what ran, in the log.
+
+## What the report does not give
+
+- **No overall 1% or 0.1% low.** The log holds each window's percentiles,
+  not the frames, and percentiles of windows cannot be merged. The report
+  gives the frame-weighted mean of window medians, the worst window's 99th
+  percentile and the longest interval. For a true 1% low, read the F9 panel
+  or capture frame times with a tool such as PresentMon.
+- **No frame-generation figures.** The intervals are the title's own
+  presents, so they are native frames. The rate frame generation outputs
+  is shown separately by the F9 panel and must never be quoted as native.
+- **No CPU, GPU or VRAM series.** Use the F9 panel or an external monitor
+  and record them beside the run.
+
+## Protocol for a comparison
+
+1. Same machine, same driver, same game build, same save and route, same
+   resolution, upscaler, frame-generation and sync settings. Write them down:
+   GPU, driver, CPU, RAM, OS build, Soprano build id (logged as `soprano build`).
+2. Separate **cold** (empty `SOPRANO_CACHE_DIR`) from **warm** (second start,
+   manifest loaded: `warm manifest: N entries` in the report) runs. Never mix.
+3. At least three runs per configuration; report each, not only the best.
+4. Change one thing at a time. Thread-count settings
+   (`SOPRANO_PIPELINE_WORKERS` and the like) no longer discard the manifest, so
+   a warm comparison across them is valid.
+5. For frame times use a fixed route of at least two minutes after the
+   world has loaded and pipelines have drained (hold released).
+
+## Record template
+
+```
+kind: real game | runtime-only | synthetic
+date, build id, driver, GPU/CPU/RAM/OS
+settings: resolution, upscaler+mode, frame generation (off/2x...), cache cold|warm
+route / scene and duration
+runs: [typical interval ms, worst p99 ms, longest ms, uneven windows] x3
+pipeline warm-up: workers, queued, held ms, manifest entries
+events: device removals, runaway compiles, quarantined replacements
+notes: anything that differed between runs
+```
+
+## Status
+
+No measured results exist for Soprano yet: the maintainers' hardware (RTX 5060 8 GB,
+i7-13700KF, 32 GB) has not been used for a run, and no real-game test has been done.
+The upstream VODKA README's tables were measured by another author on other
+hardware and are not Soprano results.
