@@ -67,6 +67,40 @@ pub struct Summary {
     pub runaways: usize,
     pub quarantined: usize,
     pub device_removals: usize,
+    /// Wall-clock times (ms since the epoch) from the log's own timestamps:
+    /// the first line, the warm manifest's load, the hold's release and the
+    /// first present window. A log without timestamps has none.
+    pub started_ms: Option<i64>,
+    pub manifest_loaded_ms: Option<i64>,
+    pub hold_released_ms: Option<i64>,
+    pub first_present_ms: Option<i64>,
+}
+
+/// Milliseconds since the epoch of the `YYYY-MM-DDTHH:MM:SS[.fraction]Z`
+/// timestamp that begins a `tracing` line, if it has one.
+pub fn timestamp_ms(line: &str) -> Option<i64> {
+    let token = line.split_whitespace().next()?.strip_suffix('Z')?;
+    let (date, time) = token.split_once('T')?;
+    let mut d = date.split('-').map(str::parse::<i64>);
+    let (year, month, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
+    if d.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (clock, fraction) = time.split_once('.').unwrap_or((time, ""));
+    let mut t = clock.split(':').map(str::parse::<i64>);
+    let (h, m, sec) = (t.next()?.ok()?, t.next()?.ok()?, t.next()?.ok()?);
+    if t.next().is_some() || !(0..24).contains(&h) || !(0..60).contains(&m) || !(0..61).contains(&sec) {
+        return None;
+    }
+    let millis: i64 = format!("{fraction:0<3}")[..3].parse().ok()?;
+    // Days from 1970-01-01 (Howard Hinnant's civil-date algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(((days * 24 + h) * 60 + m) * 60_000 + sec * 1000 + millis)
 }
 
 /// Drops ANSI colour escapes, which the log's writer adds on a terminal.
@@ -112,8 +146,13 @@ pub fn summarize(text: &str) -> Summary {
     let mut s = Summary::default();
     for raw in text.lines() {
         let line = strip_ansi(raw);
+        let at = timestamp_ms(&line);
+        if s.started_ms.is_none() {
+            s.started_ms = at;
+        }
         if let Some(w) = window(&line) {
             s.windows.push(w);
+            s.first_present_ms = s.first_present_ms.or(at);
         } else if line.contains("host pipeline workers: started") {
             s.workers = field(&line, "workers").zip(field(&line, "while_held"));
         } else if line.contains("the title's render phases are built") {
@@ -121,8 +160,10 @@ pub fn summarize(text: &str) -> Summary {
             s.render_phases_queued = field(&line, "queued_at_its_start");
         } else if line.contains("every queued one is made") {
             s.hold_released_made = field(&line, "made");
+            s.hold_released_ms = at;
         } else if line.contains("pipeline warm manifest: loaded") {
             s.manifest_entries = field(&line, "entries");
+            s.manifest_loaded_ms = at;
         } else if line.contains("pipeline creation is running away") {
             s.runaways += 1;
         } else if line.contains("shader replacement quarantined: the next run") {
@@ -203,6 +244,16 @@ impl fmt::Display for Report<'_> {
         if let Some(n) = s.hold_released_made {
             writeln!(f, "hold released after {n} pipelines made")?;
         }
+        let since_start = |t: Option<i64>| Some((t? - s.started_ms?) as f64 / 1000.0);
+        if let Some(sec) = since_start(s.manifest_loaded_ms) {
+            writeln!(f, "start to warm manifest loaded: {sec:.1} s (log timestamps)")?;
+        }
+        if let Some(sec) = since_start(s.hold_released_ms) {
+            writeln!(f, "start to hold released: {sec:.1} s (log timestamps; the title's input waits for this)")?;
+        }
+        if let Some(sec) = since_start(s.first_present_ms) {
+            writeln!(f, "start to first present window: {sec:.1} s (log timestamps)")?;
+        }
         writeln!(
             f,
             "events: {} device removals, {} runaway compiles, {} replacements quarantined",
@@ -277,6 +328,32 @@ mod tests {
         assert_eq!(s.manifest_entries, Some(102_113));
         assert_eq!((s.render_phases_ms, s.render_phases_queued, s.hold_released_made), (Some(61_000), Some(23_500), Some(23_500)));
         assert_eq!((s.runaways, s.quarantined, s.device_removals), (1, 1, 1), "the start-up notice is not a new quarantine");
+    }
+
+    #[test]
+    fn timestamps_become_milliseconds_since_the_epoch() {
+        assert_eq!(timestamp_ms("1970-01-01T00:00:00Z INFO x"), Some(0));
+        assert_eq!(timestamp_ms("1970-01-02T00:00:01.5Z x"), Some(86_401_500));
+        assert_eq!(timestamp_ms("2000-03-01T00:00:00.000000Z x"), Some(951_868_800_000), "after a leap day");
+        assert_eq!(timestamp_ms("2026-12-11T22:03:22.893526Z"), Some(1_797_026_602_893));
+        for bad in ["", "INFO soprano", "2026-13-01T00:00:00Z", "2026-12-11T25:00:00Z", "2026-12-11 22:00:00Z"] {
+            assert_eq!(timestamp_ms(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn start_up_and_warm_up_times_come_from_the_logs_timestamps() {
+        let log = "2026-12-12T10:00:00.000Z  INFO soprano: soprano build build=\"SOPRANO-BUILD-ID:dev;\"
+                   2026-12-12T10:00:02.500Z  INFO soprano_gpu::pipeline::manifest: pipeline warm manifest: loaded, x entries=5 ms=3
+                   2026-12-12T10:01:10.000Z  INFO soprano_gpu::pipeline::make: pipelines: every queued one is made, the title gets its input made=9 skipped_with_blob=0
+                   2026-12-12T10:01:20.250Z  INFO soprano_gpu::host: times between presents over 60 frames: shortest 9.0 ms, median 16.0, 95th percentile 18.0, 99th 20.0, longest 22.0; change from one to the next: median 0.4 ms, 95th percentile 1.5, largest 6.0";
+        let s = summarize(log);
+        let text = Report { kind: Kind::RuntimeOnly, summary: &s }.to_string();
+        assert!(text.contains("start to warm manifest loaded: 2.5 s"), "{text}");
+        assert!(text.contains("start to hold released: 70.0 s"), "{text}");
+        assert!(text.contains("start to first present window: 80.2 s"), "{text}");
+        let untimed = summarize("INFO x: pipelines: every queued one is made, the title gets its input made=9");
+        assert!(!Report { kind: Kind::Game, summary: &untimed }.to_string().contains("start to hold"));
     }
 
     #[test]
