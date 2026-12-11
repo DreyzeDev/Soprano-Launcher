@@ -1,0 +1,52 @@
+[package]
+name = "soprano"
+description = "Command-line front end: inspect, census, convert, run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "soprano"
+path = "src/main.rs"
+
+[dependencies]
+soprano-core.workspace = true
+soprano-pe.workspace = true
+soprano-loader.workspace = true
+soprano-hle.workspace = true
+soprano-shader = { workspace = true, features = ["host"] }
+soprano-game.workspace = true
+# Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
+soprano-gpu.workspace = true
+mimalloc.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+memchr.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+soprano-tracy.workspace = true
+soprano-ultrawide.workspace = true
+tracing.workspace = true
+
+[features]
+# Debug-level logs and the debugging switches (frame capture, stack dumps,
+# the host debug layer, scripted keys). Off in a plain release build.
+diagnostics = [
+    "soprano-core/diagnostics",
+    "soprano-gpu/diagnostics",
+    "soprano-hle/diagnostics",
+    "soprano-loader/diagnostics",
+    "soprano-shader/diagnostics",
+]
+# A Tracy profiler client (`soprano-tracy`): zones, frame marks, plots and
+# thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
+# release and diag builds.
+tracy = ["soprano-tracy/tracy"]
+# NVIDIA's Aftermath on Windows (`soprano-gpu` `aftermath.rs`, `SOPRANO_AFTERMATH`): built only
+# when asked for (`--features aftermath`).
+aftermath = ["soprano-hle/aftermath"]
+
+[lints]
+workspace = true
