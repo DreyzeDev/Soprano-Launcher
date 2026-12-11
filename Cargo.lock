@@ -440,6 +440,7 @@ name = "soprano-deflate"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "zlib-rs",
 ]
 
 [[package]]

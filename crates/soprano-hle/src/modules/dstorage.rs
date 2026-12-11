@@ -1277,7 +1277,7 @@ fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRES
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
+        let n = inflate(&source, &mut packed).map_err(|hr| inflate_failed(request, hr, &source, packed.len()))?;
         packed.truncate(n);
         return Ok(Cow::Owned(packed));
     }
@@ -1291,8 +1291,44 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
         Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
-        None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
+        None => inflate(source, out).map_err(|hr| inflate_failed(request, hr, source, out.len())),
     }
+}
+
+/// Says why a zlib request failed, with what separates a bad source from a
+/// bad decoder (issues #551 and #559): both decoders run on the same bytes
+/// into a scratch buffer, never the title's destination. Only on a failure.
+fn inflate_failed(request: &Request, hr: HRESULT, source: &[u8], out_len: usize) -> HRESULT {
+    tracing::warn!("dstorage: zlib failure detail: {}", diagnose_zlib(source, out_len));
+    fail(request, hr, "zlib")
+}
+
+/// One line of facts about a zlib source that did not inflate: the backend
+/// in use, the source's length, first and last bytes and checksum, and what
+/// each decoder says of it. Decoders that disagree point at a decoder; both
+/// refusing points at the bytes read.
+fn diagnose_zlib(source: &[u8], out_len: usize) -> String {
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
+    let head = &source[..source.len().min(8)];
+    let tail = &source[source.len().saturating_sub(8)..];
+    let mut scratch = vec![0u8; out_len];
+    let libdeflate = match soprano_deflate::Decompressor::new() {
+        Some(mut d) => format!("{:?}", d.zlib(source, &mut scratch)),
+        None => "no decompressor".to_owned(),
+    };
+    let mut scratch = vec![0u8; out_len];
+    let zlib_rs = match zlib_rs::decompress_slice(&mut scratch, source, zlib_rs::InflateConfig::default()) {
+        (done, zlib_rs::ReturnCode::Ok) => format!("Ok({})", done.len()),
+        (_, rc) => format!("Err({rc:?})"),
+    };
+    format!(
+        "backend={} source_len={} out_len={out_len} head=[{}] tail=[{}] blake3={} libdeflate={libdeflate} zlib_rs={zlib_rs}",
+        if use_libdeflate() { "libdeflate" } else { "zlib-rs" },
+        source.len(),
+        hex(head),
+        hex(tail),
+        &blake3::hash(source).to_hex()[..16],
+    )
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
@@ -1534,6 +1570,36 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    fn zlib_stream(data: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; zlib_rs::compress_bound(data.len()) + 64];
+        let (done, rc) = zlib_rs::compress_slice(&mut buf, data, zlib_rs::DeflateConfig::default());
+        assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+        done.to_vec()
+    }
+
+    #[test]
+    fn a_zlib_failure_line_says_which_decoder_refused_what() {
+        let data: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+        let stream = zlib_stream(&data);
+        // A valid stream: both decoders agree, so a failure elsewhere would be the source's.
+        let good = diagnose_zlib(&stream, data.len());
+        assert!(good.contains(&format!("libdeflate=Ok({})", data.len())), "{good}");
+        assert!(good.contains(&format!("zlib_rs=Ok({})", data.len())), "{good}");
+        assert!(good.contains(&format!("source_len={}", stream.len())), "{good}");
+        assert!(good.contains("head=[78 "), "a zlib header: {good}");
+        // A damaged one: both refuse, and the line names the bytes by checksum.
+        let mut bad = stream.clone();
+        bad[stream.len() / 2] ^= 0x40;
+        let line = diagnose_zlib(&bad, data.len());
+        assert!(line.contains("libdeflate=Err(") && line.contains("zlib_rs=Err("), "{line}");
+        assert!(line.contains("blake3="), "{line}");
+        // A destination too small: refused, with the sizes visible.
+        let short = diagnose_zlib(&stream, data.len() - 1);
+        assert!(short.contains(&format!("out_len={}", data.len() - 1)) && short.contains("libdeflate=Err("), "{short}");
+        // Nothing to read: no panic.
+        assert!(diagnose_zlib(&[], 0).contains("source_len=0"));
+    }
 
     #[test]
     fn dstorage_workers_are_capped_by_installed_memory() {
