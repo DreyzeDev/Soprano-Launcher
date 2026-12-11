@@ -13,12 +13,42 @@ hold logic in `pipeline/make.rs`, the call tracking in `pipeline/blobs.rs`,
 managed-variable list, the log format (`soprano-core/src/logging.rs`) and the
 frame-interval line (`soprano-gpu/src/host.rs`, `Meter::intervals_line`).
 
-**Not inspected in this pass:** D3D12 command submission and queues, fences and
-barriers (`queues.rs`, `fence.rs`, `barriers.rs`), residency and VRAM budgeting
-(`cardmem.rs`, `hostmem.rs`, `heaps.rs`), texture streaming, DirectStorage
-(`soprano-hle/src/modules/dstorage`), DLSS/FSR/XeSS and frame-generation paths,
-shader translation CPU cost (`soprano-shader`). They are 140k+ lines, and no
-claim is made about them.
+Second pass, read in the parts named: `cardmem.rs` (budget figures and target),
+`host.rs` `video_memory` (DXGI queries), `fence.rs` (wait paths), the DirectStorage
+request path in `soprano-hle/src/modules/dstorage.rs` and `dstorage/store.rs`
+(`wanted`), `soprano-deflate` (the wrapper and `build.rs`), and every driver
+pipeline-creation site (`git grep Create*PipelineState`).
+
+**Still not inspected:** command submission and queue overlap (`queues.rs`, `list.rs`,
+`draw.rs`), barriers (`barriers.rs`), `hostmem.rs`/`heaps.rs`/`texheap.rs` internals,
+texture-mip streaming (`mips.rs`, `texevents.rs`), DLSS/FSR/XeSS and frame-generation
+integration (`dlss.rs`, `dlssfg.rs`, `ffx.rs`, `xess.rs`, `streamline.rs`), shader
+translation CPU cost (`soprano-shader`, 65k lines). No claim is made about them.
+
+## Architecture as read from the source
+
+- **Pipelines.** Every title pipeline (graphics, compute, mesh) is created through
+  `pipeline/blobs.rs` (`pipeline/host.rs` lines ~1147, 1366, 1525, 1538), which names
+  the blob by a hash of the host description, loads it from disk if present
+  and otherwise makes it and writes it. The warm manifest maps title keys to blob
+  names so warm starts skip describing pipelines. Helper pipelines of the layer's own
+  small shaders (`host.rs`, `indirect.rs`, `planes.rs`, `rr/convert.rs`, `rt.rs`,
+  `sharpen.rs`) are created directly.
+- **VRAM.** One budget for the whole layer (`cardmem.rs`): DXGI `QueryVideoMemoryInfo`
+  for the local and non-local groups, asked at the first call of each frame (and every
+  50 ms when no frame begins), one lock-guarded cache for all readers. The target is the
+  budget less max(budget/16, 256 MB). Cards under 10 GB budget share memory and keep
+  512 MB of room when Ray Reconstruction or frame generation is on. Pools are classed
+  (cache, placeable, title demand, required) and given up in that order. The layer
+  does not call `MakeResident`/`Evict`; it sets residency priority only on its pool
+  heaps (`poolheap.rs`) and not on placed resources (`mips.rs` notes the spec forbids it).
+- **Synchronisation.** Fence waits use `WaitOnAddress` (`fence.rs`); the `sleep` calls
+  in that file are in tests and in the fallback for systems without it.
+- **Storage.** DirectStorage requests are served by `dstorage.rs`: read the source
+  (`seek_read` through a pool of readers), then zlib (libdeflate by default,
+  `SOPRANO_INFLATE=zlib` for zlib-rs) and/or BCPack, written into the title's
+  destination. Only BCPack requests use the on-disk store (`store.rs`, `wanted`: "zlib
+  alone is not stored").
 
 ## Confirmed by source
 
@@ -49,6 +79,47 @@ claim is made about them.
   record per pipeline creation (the guard). At ~100k creations this is
   microseconds against compiles of milliseconds; not measured.
 
+## DirectStorage zlib failures (issues #551, #559)
+
+Two reporters see `request failed: zlib ... hr=0x8007000d` on a valid stream, followed by
+the title's assertion at `+0x4da6315`, repeatably at one place in the world. One
+decoded the same 319,064 bytes outside the runtime with libdeflate 1.27 and Python's zlib
+without error; the other stopped the crash by selecting zlib-rs and deleting the cache.
+
+What the source and tests establish:
+
+- The failing requests have `options=0x1` (zlib only). Those never use the on-disk
+  store, so **the DirectStorage cache is not a cause** (`store.rs` `wanted`).
+- **This build of libdeflate decodes correctly on the development PC.** The new
+  `soprano-deflate` tests compare it with zlib-rs streams across 15 sizes (including
+  458,752 and 655,360, from the issues), five data kinds, seven level and strategy
+  combinations, plus 1,048,576 and 3,866,624 bytes, trailing bytes, damaged, cut and
+  too-small cases: all agree. That is not proof for every CPU: the issues are on an
+  i5-12600K and a Core Ultra 9 285K.
+- That leaves the **bytes the request read** (offset, size, the reader handle) and the
+  decoder on those CPUs. Nothing in the source distinguishes them.
+
+Done: when a zlib request fails, the log now has a `zlib failure detail` line: backend,
+source length, first and last eight bytes, BLAKE3 prefix, and what libdeflate and zlib-rs
+each return for the same bytes (decoded into scratch memory). Decoders disagreeing means
+a decoder fault; both refusing means the bytes. Not done: a fix, because the cause is not
+known. Needs a reproduction with the new line.
+
+## Compile guard review (issue #576)
+
+- **Coverage:** all title pipelines pass `blobs::call("make")` and are watched. The layer's
+  own helper pipelines are not (small, fixed shaders). A non-replacement title shader is
+  watched and reported, with nothing to quarantine.
+- **Quarantine:** a pipeline's replaced stages are all quarantined together, even if only
+  one was the cause. It is applied at `shader_replace::read` from `<cache>/pipelines`, which
+  `soprano run` and `prepare-shaders` both set before reading the folder, so both honour it;
+  `soprano translate` has no cache folder and ignores it. The replacement identity follows
+  from the filtered set, so the manifest stays consistent.
+- **Overhead:** one lock, one push and one record clone per creation, and a thread that
+  wakes once a second; unmeasured, expected far below a compile's milliseconds.
+- **Not proven:** that the 8 GiB growth rule fires on the real NVIDIA runaway. The tests
+  are simulated.
+
 ## Open from earlier work
 
 - Issue #576 root cause is in the NVIDIA driver (one `CreateComputePipelineState`
@@ -69,7 +140,10 @@ claim is made about them.
 | --- | --- |
 | `cargo check --workspace` | passes |
 | `cargo test -p soprano-gpu --lib` | 301 passed, 0 failed, 11 ignored |
-| `cargo test -p soprano bench` | 6 passed |
+| `cargo test -p soprano bench` | 8 passed |
+| `cargo test -p soprano-deflate` | 4 passed (differential decode test, synthetic data) |
+| `cargo test -p soprano-hle` | 107 passed, 2 ignored |
+| `scripts/compare-workers.ps1` against a stand-in command | passing and failing runs recorded correctly (synthetic; the game was not run) |
 | `cargo clippy -p soprano-gpu -p soprano --all-targets` | no warnings in changed code (older warnings exist elsewhere) |
 | Real NVIDIA hardware | **not run** |
 | Real game | **not run** |

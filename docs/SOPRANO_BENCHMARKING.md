@@ -37,6 +37,11 @@ low of the last minute, how busy the card and the processors are, and the
 memory of the process and card. `SOPRANO_CARD_TIMES=1` adds per-frame time by
 what ran, in the log.
 
+Start-up figures come from the log's own timestamps: time from the first log line to
+the warm manifest loading, to the title's input being released, and to the first
+present window. The first line is written after the command line is read, so it is
+process start to within the runtime's own initialisation.
+
 ## What the report does not give
 
 - **No overall 1% or 0.1% low.** The log holds each window's percentiles,
@@ -63,6 +68,43 @@ what ran, in the log.
    a warm comparison across them is valid.
 5. For frame times use a fixed route of at least two minutes after the
    world has loaded and pipelines have drained (hold released).
+
+## Worker-count comparison (cold compile)
+
+`scripts/compare-workers.ps1` runs a command per worker count on an empty cache,
+at least three times each, and writes `results.csv`: wall seconds, the highest private
+memory and working set sampled, exit code and device-removal lines in the log.
+
+```powershell
+pwsh scripts\compare-workers.ps1 -Exe .\soprano.exe -Workers 8,12,16 -Runs 3 -Kind runtime-only `
+  -CommandArgs 'prepare-shaders "F:\Games\Title" --pipelines --jobs {workers}' -OutDir .\bench-workers
+```
+
+`{workers}` is replaced in the arguments, and `SOPRANO_PIPELINE_WORKERS` is set for the
+child. `prepare-shaders` sizes itself with `--jobs`; `soprano run` with the environment
+variable. A configuration with any non-zero exit code or device removal is not a
+candidate however fast it was. The result is pipeline-making time; it says nothing about
+frame rate, and a faster cold compile must not be quoted as a performance gain in play.
+The harness was tested only against a stand-in command, not against the game.
+
+## Hardware validation checklist (RTX 5060 8 GB)
+
+Nothing here has been done. For each item record driver, build id and result.
+
+- [ ] Driver 616.x: replay issue #576's start, with the shipped replacement present.
+  Expect a `running away` error line and a quarantine file after it; the next start must
+  log `shader replacement quarantined: its pipeline ran away` and no longer stall.
+- [ ] Cold cache then warm cache start: `bench-report` shows manifest entries 0 then N,
+  and the hold released far sooner the second time.
+- [ ] Change `SOPRANO_PIPELINE_WORKERS` between two warm starts: the manifest must still load.
+- [ ] 8 GB VRAM pressure: play a streaming-heavy route for 30 minutes with F9 on; note the
+  card's memory against its budget, any texture-quality drops and any stalls.
+- [ ] Revisit the DirectStorage failure location of #551 `(-2352, -5528, 7)`; on a failure keep
+  the `zlib failure detail` line.
+- [ ] Device-removal recovery: after one, the log names the creation running at the time.
+- [ ] Long run: two hours, memory flat apart from caches.
+- [ ] Frame generation on and off: compare the title's own present intervals (native) apart
+  from the F9 panel's generated rate.
 
 ## Record template
 

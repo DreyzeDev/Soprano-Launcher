@@ -11,7 +11,11 @@ moves from "measure" to "change" only when a run shows the effect
    cache-size settings (audit C1).
 2. Warm manifest survives worker-count and scheduling settings (C2).
 3. Runaway-compile guard with replacement quarantine (C3, issue #576).
-4. `soprano bench-report` (C7).
+4. `soprano bench-report` with start-up timings from log timestamps (C7).
+5. `scripts/compare-workers.ps1`: cold-cache worker comparison harness (S1), tested on a
+   stand-in command only.
+6. DirectStorage zlib failure diagnostics (#551, #559) and a differential test of the
+   libdeflate build. The cause is still unknown.
 
 ## Next, by impact
 
@@ -22,6 +26,7 @@ moves from "measure" to "change" only when a run shows the effect
 | 3 | Warm-start hold of 3 s (S2/C4) | Up to ~3.25 s on every warm start | A run showing what the title queues in those seconds |
 | 4 | One manifest per identity; log why a manifest was rejected (#572 points 2-3) | Switching between two pipeline-affecting configs rebuilds everything each time | None, it is bookkeeping; needs a design for pruning |
 | 5 | Normalise `SOPRANO_UPSCALER` to off/on in the identity | DLSS to FSR still discards the manifest | `SOPRANO_WARM_MANIFEST=verify` run showing pipelines are equal |
+| 5b | Reproduce #551/#559 with the `zlib failure detail` line; then fix the read path or the decoder dispatch | Crashes at a fixed place for at least two users | A log containing the line, and the CPU model |
 | 6 | Audit the unread subsystems: queues and fences, residency and VRAM budget on 8 GB, DirectStorage (#551, #559), shader translation CPU cost | Not inspected so far; most likely sources of frame-time wins | A frame-time capture that points at one of them (F9 panel, `SOPRANO_CARD_TIMES`) |
 | 7 | Hash the executable off the start-up path or with `mmap`+`rayon` (C6) | Saves roughly the executable's size divided by hash speed per start | Time `identity_now` on a release build first |
 
