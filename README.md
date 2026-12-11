@@ -71,7 +71,7 @@ reflex = on
 
 ## What is different in this fork
 
-- **The warm pipeline manifest survives unrelated settings.** It used to be thrown away, and all ~100k pipelines described again, when you changed anything the launcher passes to the runtime, such as the DLSS preset or a runtime folder. Only variables that can change what a pipeline is made from now count. `SOPRANO_UPSCALER` and `SOPRANO_UPSCALER_SCALE` still do.
+- **The warm pipeline manifest survives unrelated settings.** It used to be thrown away, and all ~100k pipelines described again, when you changed anything the launcher passes to the runtime, such as the DLSS preset or a runtime folder. Only variables that can change what a pipeline is made from now count.
 - **Runaway-compile guard.** If a single pipeline creation makes the process grow by 8 GiB or more (`SOPRANO_COMPILE_RUNAWAY_GB`, `0` turns it off), the guard logs the pipeline and shaders, and quarantines the shader replacement it held in `replacement-quarantine-v1.txt` in the pipeline cache. The next start uses the normal translation of that program. The driver call itself cannot be cancelled safely, so the first run is not protected. Delete the file or set `SOPRANO_REPLACEMENT_QUARANTINE=off` to use the replacement again.
 - **Updates** come from this repository's releases only.
 
