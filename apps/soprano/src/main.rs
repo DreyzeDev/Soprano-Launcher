@@ -4,6 +4,7 @@
 //! the user's cache directory (outside the repository).
 
 mod agility;
+mod bench;
 mod census;
 mod copyback;
 mod heap_events;
@@ -163,6 +164,14 @@ enum Command {
     /// (`soprano-gpu` `nvprofile.rs`). Exit code 0 set, 1 failed, 2 needs
     /// administrator rights, 3 nothing to do here.
     Nvprofile,
+    /// Summarise a run's log: the title's present intervals, pipeline
+    /// warm-up, compile-guard events and device removals. `--kind` says what
+    /// the run was, and is printed with the numbers.
+    BenchReport {
+        log: PathBuf,
+        #[arg(long, value_enum)]
+        kind: bench::Kind,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -239,6 +248,7 @@ fn main() -> Result<()> {
         }
         Command::Config => show_config(),
         Command::Nvprofile => std::process::exit(soprano_hle::nvprofile::command()),
+        Command::BenchReport { log, kind } => bench::run(&log, kind),
     }
 }
 

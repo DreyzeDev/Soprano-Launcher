@@ -52,7 +52,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 44] = [
+const RUNTIME_ONLY: [&str; 51] = [
     // Post-process SDK locations and options (`dlss`, `streamline`, `ffx`,
     // `xess`, `xefg`), the overlay, tearing, controller and streaming-cache
     // settings: each is read only by those modules, never while a title
@@ -77,6 +77,15 @@ const RUNTIME_ONLY: [&str; 44] = [
     "SOPRANO_DS_LIGHTBAR",
     "SOPRANO_MNK_BINDINGS",
     "SOPRANO_DSTORAGE_CACHE_GB",
+    // Thread counts and scheduling: when, and on which thread, a pipeline is
+    // made (`pipeline::make`, `subrender`), never what it is made from.
+    "SOPRANO_PIPELINE_WORKERS",
+    "SOPRANO_IN_WORLD_PIPELINE_WORKERS",
+    "SOPRANO_SUBRENDER_WORKERS",
+    "SOPRANO_THROTTLE_NV_COMPILER",
+    "SOPRANO_NV_COMPILER_PRIO",
+    "SOPRANO_WAIT_PIPELINES",
+    "SOPRANO_LAZY_PIPELINES",
     "SOPRANO_PRELOAD",
     "SOPRANO_KEEP_GRAPHICS_PIPELINES",
     "SOPRANO_KEEP_DRAWN_PIPELINES",
@@ -679,6 +688,22 @@ mod tests {
         // Variables that can change a pipeline stay in the identity.
         for name in ["SOPRANO_RT", "SOPRANO_ASYNC_COMPUTE", "SOPRANO_SHADER_REPLACE", "SOPRANO_UPSCALER_SCALE", "SOPRANO_UPSCALER"] {
             assert!(affects_blobs(OsStr::new(name)), "{name} must stay in the identity");
+        }
+    }
+
+    /// The tuning knobs users are told to change (worker counts, driver
+    /// compiler threads, when pipelines are made) decide when and on which
+    /// thread a pipeline is made, never what it is made from, so changing
+    /// one must not throw the manifest away and re-describe every pipeline.
+    #[test]
+    fn thread_count_and_scheduling_switches_keep_the_manifest() {
+        let scheduling = [
+            "SOPRANO_PIPELINE_WORKERS", "SOPRANO_IN_WORLD_PIPELINE_WORKERS", "SOPRANO_SUBRENDER_WORKERS",
+            "SOPRANO_THROTTLE_NV_COMPILER", "SOPRANO_NV_COMPILER_PRIO", "SOPRANO_WAIT_PIPELINES",
+            "SOPRANO_LAZY_PIPELINES",
+        ];
+        for name in scheduling {
+            assert!(!affects_blobs(OsStr::new(name)), "{name} discards the manifest");
         }
     }
 
