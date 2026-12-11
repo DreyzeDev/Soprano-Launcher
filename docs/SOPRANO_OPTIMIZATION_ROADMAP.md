@@ -17,6 +17,12 @@ moves from "measure" to "change" only when a run shows the effect
 6. DirectStorage zlib failure diagnostics (#551, #559) and a differential test of the
    libdeflate build. The cause is still unknown.
 
+7. The launcher's quick settings (upscaler, frame generation, Reflex, sharpening, texture
+   detail, display mode and fields) no longer discard the warm manifest. Needs a
+   `SOPRANO_WARM_MANIFEST=verify` run to confirm on hardware.
+8. Settle waits and the pipeline drain summary logged at info level and read by
+   `bench-report`; the DirectStorage failure line also re-reads the source.
+
 ## Next, by impact
 
 | Priority | Item | Why | Gate before changing code |
@@ -27,6 +33,8 @@ moves from "measure" to "change" only when a run shows the effect
 | 4 | One manifest per identity; log why a manifest was rejected (#572 points 2-3) | Switching between two pipeline-affecting configs rebuilds everything each time | None, it is bookkeeping; needs a design for pruning |
 | 5 | Normalise `SOPRANO_UPSCALER` to off/on in the identity | DLSS to FSR still discards the manifest | `SOPRANO_WARM_MANIFEST=verify` run showing pipelines are equal |
 | 5b | Reproduce #551/#559 with the `zlib failure detail` line; then fix the read path or the decoder dispatch | Crashes at a fixed place for at least two users | A log containing the line, and the CPU model |
+| 5c | A `--features diagnostics` run with `SOPRANO_CARD_TIMES` at a known route: read the `WHY_UNTOLD` counts (H1), settle reasons, free-piece counts of `heaps.rs` (H3) | The only way to learn whether queue overlap or allocator scans cost anything | A measurement build; not a game-play benchmark |
+| 5d | Bisecting per-stage quarantine across runs | A graphics pipeline with two replaced stages quarantines both | Design review of the replacement lifecycle; a hardware repro of a graphics-stage runaway |
 | 6 | Audit the unread subsystems: queues and fences, residency and VRAM budget on 8 GB, DirectStorage (#551, #559), shader translation CPU cost | Not inspected so far; most likely sources of frame-time wins | A frame-time capture that points at one of them (F9 panel, `SOPRANO_CARD_TIMES`) |
 | 7 | Hash the executable off the start-up path or with `mmap`+`rayon` (C6) | Saves roughly the executable's size divided by hash speed per start | Time `identity_now` on a release build first |
 

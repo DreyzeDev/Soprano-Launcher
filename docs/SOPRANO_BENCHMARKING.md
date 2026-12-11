@@ -37,6 +37,16 @@ low of the last minute, how busy the card and the processors are, and the
 memory of the process and card. `SOPRANO_CARD_TIMES=1` adds per-frame time by
 what ran, in the log.
 
+Also read: the `settles:` line (ms per frame the submitting thread waited for the card, by
+reason; reported as the mean and worst of the runtime's 5 s windows) and the last
+`host pipelines: all made` line (pipelines made, loaded, skipped by the manifest, and worker
+seconds translating, making and waiting). Those seconds are summed over workers, so they exceed
+wall time when workers run together, and "making" includes translation, the host's description
+and the driver compile. The settle wait is CPU time spent waiting; it is not a GPU-idle figure.
+Queue-level, upload, mip and allocation figures exist only in a `--features diagnostics` build
+(`SOPRANO_CARD_TIMES`); measure with that build separately and say so, as it is not the build
+players run.
+
 Start-up figures come from the log's own timestamps: time from the first log line to
 the warm manifest loading, to the title's input being released, and to the first
 present window. The first line is written after the command line is read, so it is

@@ -19,11 +19,18 @@ request path in `soprano-hle/src/modules/dstorage.rs` and `dstorage/store.rs`
 (`wanted`), `soprano-deflate` (the wrapper and `build.rs`), and every driver
 pipeline-creation site (`git grep Create*PipelineState`).
 
-**Still not inspected:** command submission and queue overlap (`queues.rs`, `list.rs`,
-`draw.rs`), barriers (`barriers.rs`), `hostmem.rs`/`heaps.rs`/`texheap.rs` internals,
-texture-mip streaming (`mips.rs`, `texevents.rs`), DLSS/FSR/XeSS and frame-generation
-integration (`dlss.rs`, `dlssfg.rs`, `ffx.rs`, `xess.rs`, `streamline.rs`), shader
-translation CPU cost (`soprano-shader`, 65k lines). No claim is made about them.
+Third pass: `queues.rs` (design comments, switches, queue types), the settle documentation
+and the synchronous-submission wait in `host.rs` (`settle`, `late`, `late_line`,
+`Host::execute` region), `fence.rs` wait paths, `hostmem.rs` (accounting), `heaps.rs`
+(`take`, `give`, pool layout), the header design of `mips.rs`, `mip_bias.rs`,
+`pipeline.rs` (`shader`, `Shader`, `timed`), `pipeline/make.rs` (`say_drained`), the
+launcher-setting table in `soprano-game/src/settings.rs`, the helper pipeline creation sites.
+
+**Still not inspected:** the bodies of `list.rs`/`draw.rs` (command recording),
+`barriers.rs` (2,163 lines), `texheap.rs`, `mips.rs` and `texevents.rs` beyond their design
+comments, the dispatch code of `dlss.rs`, `dlssfg.rs`, `ffx.rs`, `xess.rs`, `streamline.rs`
+and `rr/`, and the translation passes of `soprano-shader` (65k lines). No claim is made
+about them; the three-pass audit above is a map, not a review of the whole runtime.
 
 ## Architecture as read from the source
 
@@ -79,6 +86,120 @@ translation CPU cost (`soprano-shader`, 65k lines). No claim is made about them.
   record per pipeline creation (the guard). At ~100k creations this is
   microseconds against compiles of milliseconds; not measured.
 
+## Third pass: GPU execution, memory, streaming, upscalers, translation
+
+Findings are labelled **confirmed** (read in the source), **hypothesis** (needs a run), or
+**design** (how it is built, not a defect).
+
+### Queues and synchronisation (`queues.rs`, `host.rs`)
+
+- **Design.** Two host queues, graphics and compute, plus a copy queue. The title's one
+  graphics queue and four compute queues map to host queues `GRAPHICS` and `COMPUTE`: all
+  four title compute queues share one host compute queue, in submission order.
+  `SOPRANO_ASYNC_COMPUTE` is on by default, which makes the compute queue a true
+  `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (`queues::async_compute`); `SOPRANO_ONE_QUEUE=1`
+  puts everything on the graphics queue. The queues wait for each other only for six named
+  reasons (`WHY_TITLE`..`WHY_FETCH`), each placed by `Host::order`.
+- **Design.** Submissions are sent ahead as "flights" and landed by a relay thread
+  (`late()`, default on; `SOPRANO_GPU_TIMING` turns it off). The CPU waits for the card at
+  six documented settle points (a synchronous submission of the layer's own, title memory a
+  flight may write being read, a stale host-copy range, a memory-value wait nothing
+  satisfies, a fence wait without an event, too many lists in the air).
+- **Confirmed.** Fence waits are event or `WaitOnAddress` based; the `sleep` calls in
+  `fence.rs` are in tests and in a fallback.
+- **Hypothesis H1.** `WHY_UNTOLD` orders a send "behind every flight of the other queue"
+  whenever a texture could be reached through a view picked from a heap, which the layer
+  does not track. That is correct but conservative; how often it fires, and whether it costs
+  overlap on this PC, is unknown. Its counters exist only in a `--features diagnostics` build
+  (`queues::COUNTS`, `queues::line`).
+- **Hypothesis H2.** The title's four compute queues share one host queue, so compute work
+  the title meant to run concurrently on separate queues is serialised against itself.
+  Whether it matters is unknown; it was the safe choice. Not a change to make without a trace.
+- **Not found:** a redundant barrier, a needless submission or a wrong state transition.
+  `barriers.rs` and the recording code were not read.
+
+### Instrumentation gap (confirmed, fixed in part)
+
+A release build logs at info and above only (`soprano-core/src/logging.rs`, `CAP`). Two
+reports that matter most were debug lines, so a release log could not show them although
+their counters run in every build:
+
+- the time the submitting thread waited for the card in settles, per frame and by reason
+  (`host.rs` `late_line`): now one `settles:` info line per 5 s report;
+- the pipeline drain summary (`pipeline/make.rs` `say_drained`): pipelines made, loaded
+  from blobs, skipped by the manifest, and worker seconds spent translating, making and
+  waiting: now an info line when a batch of 10 or more drains.
+
+`soprano bench-report` reads both. Everything else about queue waits, fence waits, uploads,
+mip delays and allocation counts is still only in a diagnostics build, and none of it was
+promoted: those lines are many and per frame, and a measurement build is the right place.
+
+### Host memory (`hostmem.rs`, `heaps.rs`)
+
+- **Design.** `hostmem.rs` is an account, not an allocator: atomic counters per pool and
+  place, kept by private-data tags that release themselves when D3D12 destroys the object.
+  It adds no allocation to a resource's life beyond the tag.
+- **Design.** `heaps.rs` cuts the buffers a frame makes and lets go from 128 MiB heaps
+  (`HEAP`), 64 KiB steps, buffers up to 32 MiB (`MOST`; larger are committed), from the
+  fullest heap with room, with one empty spare per kind and the driver call made outside the
+  lock. Committed buffers made every frame "keep the card at paging work" is the stated
+  reason. Pieces are given back when the host destroys the buffer, after the submissions that
+  name it have finished.
+- **Hypothesis H3.** `take` scans each heap's free list with `iter().find` under one global
+  mutex: linear in the free pieces of a fragmented heap, taken on the order of hundreds of
+  times a frame. Not shown to cost anything; the free-piece counts are not logged. Changing
+  the allocator needs a benchmark first (the rule for this stage).
+
+### Mip streaming (`mips.rs`, design comment only)
+
+One host texture per level-set change, detiled on the CPU into upload memory, copied on the
+card and swapped at completion; completion needs every byte of a read's buffer to have
+landed; a buffer is freed only when no request holds it. Kept textures are named by file
+path hash, texinfo index and first level. **No defect established.** The failure mode of
+issues #551 and #559 (a failed storage request) leaves a change incomplete; what that does to
+the title is the title's own assertion. Hypotheses about repeated uploads or spikes need a
+`--features diagnostics` run with `SOPRANO_CARD_TIMES`.
+
+### Upscaler and settings propagation (confirmed, fixed)
+
+`SOPRANO_UPSCALER`, `_UPSCALER_SCALE`, `_FRAME_GENERATOR`, `_FRAME_GENERATION`, `_REFLEX`,
+`_SHARPENER`, `_SHARPENING`, `_TEXTURE_DETAIL`, `_FIRST_PERSON`, `_DISPLAY_MODE`,
+`_FRAME_RATE`, `_TRAFFIC_DENSITY` and `_CROWD_DENSITY` are the launcher's quick settings that
+only set fields of the title's settings block or answer to runtime modules
+(`soprano-game/src/settings.rs`, `Target`). The mip bias changes dynamic samplers only
+(`mip_bias.rs`: "static samplers in root signatures are not touched"), so they cannot change a
+blob's name. They no longer discard the warm manifest: switching DLSS to FSR keeps it.
+Screen effects (re-translate shaders), `SOPRANO_RESOLUTION`, `SOPRANO_HDR`, `SOPRANO_RR` and
+`SOPRANO_MIP_BIAS` stay counted. **Needs a `SOPRANO_WARM_MANIFEST=verify` run on hardware to
+confirm no entry differs after switching.** If one did, the cost is a pipeline made late,
+which then corrects its entry.
+
+### Shader translation cost (`pipeline.rs`)
+
+- **Confirmed.** Every container is interned by its BLAKE3 (`shader`), and each of its
+  translations (`translated`, `unreplaced`, `quad`) is a `OnceLock`, so one program is
+  translated once per run however many pipelines use it; a second thread asking waits for the
+  first (`timed`, counted apart in `TRANSLATION_NS[1]`).
+- **Confirmed.** The disk shader cache covers translations across runs (`shader_cache.rs`,
+  not read in full).
+- **Not established.** Which translation passes cost most. The drain line now gives translation
+  seconds against making seconds per run; a per-pass profile needs Tracy
+  (`soprano-tracy`, the `shader translation` zones exist).
+
+### Compile guard, helper shaders and per-stage quarantine
+
+- **Helper pipelines** (`host.rs` heap scatter and others, `indirect.rs`, `planes.rs`,
+  `rr/convert.rs`, `rt.rs`, `sharpen.rs`) are built from fixed HLSL in the repository
+  (compiled with FXC at run time), so title data cannot change them. No runaway through them
+  is known. Watching them with the guard would need a call at about ten sites and would only
+  log; not done, because there is nothing to show it is needed.
+- **Per-stage quarantine is not identifiable from the signal.** A graphics pipeline is created
+  by one `CreateGraphicsPipelineState` call that compiles every stage; the process memory
+  cannot say which stage grew. A compute pipeline has one shader, so the #576 case is exact.
+  Telling stages apart would need a bisecting policy across runs (quarantine one stage,
+  see whether the next run still runs away), which changes the replacement lifecycle and is
+  proposed, not built.
+
 ## DirectStorage zlib failures (issues #551, #559)
 
 Two reporters see `request failed: zlib ... hr=0x8007000d` on a valid stream, followed by
@@ -100,10 +221,14 @@ What the source and tests establish:
   decoder on those CPUs. Nothing in the source distinguishes them.
 
 Done: when a zlib request fails, the log now has a `zlib failure detail` line: backend,
-source length, first and last eight bytes, BLAKE3 prefix, and what libdeflate and zlib-rs
-each return for the same bytes (decoded into scratch memory). Decoders disagreeing means
-a decoder fault; both refusing means the bytes. Not done: a fix, because the cause is not
-known. Needs a reproduction with the new line.
+source length, first and last eight bytes, BLAKE3 prefix, what libdeflate and zlib-rs each
+return for the same bytes (decoded into scratch memory), and `reread=`: the source read again
+from the file and compared with what the decoder was given (`identical`, `DIFFERENT (first
+difference at byte N)`, or the second read's failure). Reading it: decoders disagree, a decoder
+fault; both refuse and `reread=identical`, the bytes are the file's and not a transient read
+fault; `reread=DIFFERENT`, the first read was wrong. Not done: a fix, because the cause is not
+known. Source reads use `ReOpenFile` handles per worker and `seek_read` with an explicit
+offset; nothing in them explains wrong bytes. Needs a reproduction with the new line.
 
 ## Compile guard review (issue #576)
 
@@ -140,7 +265,7 @@ known. Needs a reproduction with the new line.
 | --- | --- |
 | `cargo check --workspace` | passes |
 | `cargo test -p soprano-gpu --lib` | 301 passed, 0 failed, 11 ignored |
-| `cargo test -p soprano bench` | 8 passed |
+| `cargo test -p soprano bench` | 10 passed |
 | `cargo test -p soprano-deflate` | 4 passed (differential decode test, synthetic data) |
 | `cargo test -p soprano-hle` | 107 passed, 2 ignored |
 | `scripts/compare-workers.ps1` against a stand-in command | passing and failing runs recorded correctly (synthetic; the game was not run) |
