@@ -1299,8 +1299,31 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
 /// bad decoder (issues #551 and #559): both decoders run on the same bytes
 /// into a scratch buffer, never the title's destination. Only on a failure.
 fn inflate_failed(request: &Request, hr: HRESULT, source: &[u8], out_len: usize) -> HRESULT {
-    tracing::warn!("dstorage: zlib failure detail: {}", diagnose_zlib(source, out_len));
+    // The source read again from the file, to tell bytes that were read wrongly (a transient fault, a
+    // race) from bytes that are the file's and refuse to inflate. Not for a memory source, which is the
+    // title's own buffer and not read.
+    let reread = if request.options & MEMORY_SOURCE == 0 && source.len() == request.source_size as usize {
+        let mut again = vec![0u8; source.len()];
+        let read = read_from(request, &mut again).map(|()| again);
+        reread_note(source, read.as_deref().map_err(|hr| *hr))
+    } else {
+        "not read again (a memory source, or its length differs from the request's)".to_owned()
+    };
+    tracing::warn!("dstorage: zlib failure detail: {} reread={reread}", diagnose_zlib(source, out_len));
     fail(request, hr, "zlib")
+}
+
+/// Whether the bytes read a second time are the first's: `identical`, the first byte that differs, or
+/// the failure of the second read.
+fn reread_note(first: &[u8], second: Result<&[u8], HRESULT>) -> String {
+    match second {
+        Ok(again) if again == first => "identical".to_owned(),
+        Ok(again) => {
+            let at = first.iter().zip(again).position(|(a, b)| a != b).unwrap_or(first.len().min(again.len()));
+            format!("DIFFERENT (first difference at byte {at} of {})", first.len())
+        }
+        Err(hr) => format!("failed ({:#010x})", hr as u32),
+    }
 }
 
 /// One line of facts about a zlib source that did not inflate: the backend
@@ -1576,6 +1599,16 @@ mod queue_tests {
         let (done, rc) = zlib_rs::compress_slice(&mut buf, data, zlib_rs::DeflateConfig::default());
         assert_eq!(rc, zlib_rs::ReturnCode::Ok);
         done.to_vec()
+    }
+
+    #[test]
+    fn a_second_read_of_the_source_is_compared_with_the_first() {
+        let first = [1u8, 2, 3, 4, 5];
+        assert_eq!(reread_note(&first, Ok(&first)), "identical");
+        assert_eq!(reread_note(&first, Ok(&[1, 2, 9, 4, 5])), "DIFFERENT (first difference at byte 2 of 5)");
+        assert_eq!(reread_note(&first, Ok(&[1, 2, 3])), "DIFFERENT (first difference at byte 3 of 5)");
+        assert_eq!(reread_note(&first, Err(END_OF_FILE)), format!("failed ({:#010x})", END_OF_FILE as u32));
+        assert_eq!(reread_note(&[], Ok(&[])), "identical");
     }
 
     #[test]
