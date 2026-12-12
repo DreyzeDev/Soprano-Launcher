@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct3D12::{
 
 use super::{
     ALLOCATOR_IIDS, LIST_FUNCTIONS, LIST_IIDS, List, NEWER_LIST_FUNCTIONS, Object, PAGEABLE_IIDS,
-    S_OK, This, Written, close, create_allocator, defer_write, new_list,
+    NEWER_THIN_FUNCTIONS, S_OK, THIN_FUNCTIONS, This, Written, create_allocator, defer_write, new_list,
 };
 use crate::host::wait_test_support::{QueueGate, adapter_name, queue_state};
 use crate::host::{Host, host, late};
@@ -75,26 +75,33 @@ fn list(kind: u32, newer: bool) -> GuestObject {
         S_OK
     );
     // Select the guest interface independently of the global title profile.
-    // The test owns the only reference and restores its count below.
+    // The test owns the only reference and restores its count below. With
+    // deferred lists (the default) a title list is a front whose calls are
+    // written down (`thin`), and the title reaches it through the thin
+    // tables: the test does the same, so a masked wait takes the path a
+    // player's run takes (stream, then translation on a list of ours).
+    // With `SOPRANO_DEFER_LISTS=0` it uses the direct tables instead.
+    let thin = super::thin::is_front(result);
     unsafe {
-        (*result.cast_mut().cast::<List>()).object = Object::new(if newer {
-            &NEWER_LIST_FUNCTIONS
-        } else {
-            &LIST_FUNCTIONS
+        (*result.cast_mut().cast::<List>()).object = Object::new(match (thin, newer) {
+            (true, true) => &NEWER_THIN_FUNCTIONS,
+            (true, false) => &THIN_FUNCTIONS,
+            (false, true) => &NEWER_LIST_FUNCTIONS,
+            (false, false) => &LIST_FUNCTIONS,
         });
     }
     crate::object::add_ref(result);
     assert!(
         super::host_list(result).is_some(),
-        "this test drives the direct list tables and needs a host list: run it with SOPRANO_DEFER_LISTS=0 \
-         (with deferred lists, the default, a title list has no host list until it is replayed, and `defer_write` \
-         writes at once)"
+        "the list has no host list to record on (deferred: {thin})"
     );
     GuestObject(result)
 }
 
 fn submit(queue: &GuestObject, list: &GuestObject) {
-    assert_eq!(close(list.0), S_OK);
+    // As the title does, through the list's own table (a front's close is not the direct one).
+    let close: extern "system" fn(This) -> u32 = unsafe { transmute(list.slot(9)) };
+    assert_eq!(close(list.0), 0);
     let execute: extern "system" fn(This, u32, *const This) = unsafe { transmute(queue.slot(10)) };
     execute(queue.0, 1, &list.0);
 }
@@ -234,10 +241,11 @@ fn check_gpu_producer(host: &Host, consumer: &GuestObject) {
 }
 
 #[test]
-#[ignore = "requires a D3D12 adapter with enhanced barriers and two host queues, and SOPRANO_DEFER_LISTS=0"]
+#[ignore = "requires a D3D12 adapter with enhanced barriers and two host queues; runs the deferred (default) or direct (SOPRANO_DEFER_LISTS=0) path"]
 fn wait32_mask_on_guest_queues() {
     let host = host().expect("a D3D12 device with enhanced barriers");
     println!("D3D12 adapter: {}", adapter_name(host));
+    println!("list path: {}", if super::thin::on() { "deferred (thin fronts)" } else { "direct" });
     assert!(late(), "test requires deferred submissions");
     assert_eq!(
         for_kind(COMPUTE_KIND),
