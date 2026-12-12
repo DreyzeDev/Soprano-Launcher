@@ -84,7 +84,12 @@ fn list(kind: u32, newer: bool) -> GuestObject {
         });
     }
     crate::object::add_ref(result);
-    assert!(super::host_list(result).is_some());
+    assert!(
+        super::host_list(result).is_some(),
+        "this test drives the direct list tables and needs a host list: run it with SOPRANO_DEFER_LISTS=0 \
+         (with deferred lists, the default, a title list has no host list until it is replayed, and `defer_write` \
+         writes at once)"
+    );
     GuestObject(result)
 }
 
@@ -229,7 +234,7 @@ fn check_gpu_producer(host: &Host, consumer: &GuestObject) {
 }
 
 #[test]
-#[ignore = "requires a D3D12 adapter with enhanced barriers and two host queues"]
+#[ignore = "requires a D3D12 adapter with enhanced barriers and two host queues, and SOPRANO_DEFER_LISTS=0"]
 fn wait32_mask_on_guest_queues() {
     let host = host().expect("a D3D12 device with enhanced barriers");
     println!("D3D12 adapter: {}", adapter_name(host));
