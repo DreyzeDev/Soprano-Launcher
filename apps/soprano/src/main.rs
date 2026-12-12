@@ -13,6 +13,7 @@ mod inspect;
 mod mips;
 mod mods;
 mod pieces;
+mod probe;
 mod run;
 mod shader;
 mod subrender;
@@ -172,6 +173,21 @@ enum Command {
         #[arg(long, value_enum)]
         kind: bench::Kind,
     },
+    /// Build one compute shader into a pipeline in a child process that a job
+    /// object limits (commit and time): finds a replacement whose driver
+    /// compile runs away (#576) without risking this machine. Without a file,
+    /// a built-in DXBC test shader.
+    ProbeShader {
+        file: Option<PathBuf>,
+        /// Commit limit of the child, in GiB.
+        #[arg(long, default_value_t = 6.0)]
+        memory_gb: f64,
+        /// Time limit, in seconds.
+        #[arg(long, default_value_t = 120)]
+        time_s: u64,
+    },
+    #[command(hide = true)]
+    ProbeShaderChild { file: Option<PathBuf> },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -249,6 +265,8 @@ fn main() -> Result<()> {
         Command::Config => show_config(),
         Command::Nvprofile => std::process::exit(soprano_hle::nvprofile::command()),
         Command::BenchReport { log, kind } => bench::run(&log, kind),
+        Command::ProbeShader { file, memory_gb, time_s } => probe::run(file, memory_gb, time_s),
+        Command::ProbeShaderChild { file } => probe::child(file.as_deref()),
     }
 }
 
