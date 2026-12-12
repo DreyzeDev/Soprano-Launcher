@@ -89,6 +89,35 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 
+/// Title barrier groups and entries made [`FULL`] (everything before, everything after: the card stands at
+/// that point), by cause: a group of an unknown type or size, an entry with a value outside the title's
+/// mappings. Counted in every build, as the diagnostics' counts are not in a release; the premise is that
+/// both are 0. Said with the first values, up to [`SAID_AT_MOST`] times a cause.
+static FULLED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+const SAID_AT_MOST: u64 = 8;
+
+/// Whether the `n`th (1-based) occurrence of a cause is one to say.
+fn to_say(n: u64) -> bool {
+    n <= SAID_AT_MOST
+}
+
+/// Counts a [`FULL`] made of a group (cause 0) or of an entry's values (cause 1), and says the first few.
+fn fulled(cause: usize, what: impl FnOnce() -> String) {
+    let n = FULLED[cause].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if to_say(n) {
+        tracing::warn!(
+            "barriers: a title barrier {} became a full barrier (expected 0; occurrence {n} of this cause){}",
+            ["group of an unknown type or size", "entry with values outside the title's mappings"][cause],
+            what()
+        );
+    }
+}
+
+/// The [`FULL`] barriers made so far, by cause (group, values).
+pub(crate) fn fulled_so_far() -> [u64; 2] {
+    FULLED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
@@ -710,6 +739,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     if groups.is_null() || count > MOST_GROUPS {
         #[cfg(feature = "diagnostics")]
         stats::add(stats::UNKNOWN_GROUPS, 1);
+        fulled(0, || format!(": {count} groups, the list {}", if groups.is_null() { "null" } else { "too long" }));
         read.keep(FULL);
     } else {
         // SAFETY: the title passes `count` groups.
@@ -718,6 +748,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
             if group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS {
                 #[cfg(feature = "diagnostics")]
                 stats::add(stats::UNKNOWN_GROUPS, 1);
+                fulled(0, || format!(": {} records", group.count));
                 read.keep(FULL);
                 continue;
             }
@@ -761,6 +792,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                 _ => {
                     #[cfg(feature = "diagnostics")]
                     stats::add(stats::UNKNOWN_GROUPS, 1);
+                    fulled(0, || format!(": type {}", group.kind));
                     read.keep(FULL);
                 }
             }
@@ -941,6 +973,7 @@ impl Read {
         if !g.known() {
             #[cfg(feature = "diagnostics")]
             stats::add(stats::UNKNOWN_VALUES, 1);
+            fulled(1, || format!(": sync {:#x}>{:#x}, access {:#x}>{:#x}", g.sync[0], g.sync[1], g.access[0], g.access[1]));
             self.keep(FULL);
         } else if g.sync[0] == SYNC_NONE {
             self.dropped[0] += 1;
@@ -1973,6 +2006,33 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_entry_outside_the_titles_mappings_becomes_a_full_barrier_and_is_counted() {
+        let known = Global { sync: [SYNC_COPY, SYNC_COMPUTE_SHADING], access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE] };
+        // Ray-tracing structure sync and access, and stream output, are not in the title's mappings.
+        let unknown_sync = Global { sync: [0x80_0000, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] };
+        let unknown_access = Global { sync: [SYNC_COPY, SYNC_COPY], access: [0x4000, ACCESS_COMMON] };
+        assert!(known.known() && !unknown_sync.known() && !unknown_access.known());
+        assert!(Global { sync: [SYNC_ALL; 2], access: [ACCESS_NO_ACCESS; 2] }.known(), "NO_ACCESS is known");
+
+        let before = fulled_so_far();
+        let mut read = Read::default();
+        read.take(known);
+        read.take(unknown_sync);
+        read.take(Global { sync: [SYNC_NONE, SYNC_COPY], access: [ACCESS_COMMON; 2] });
+        read.take(unknown_access);
+        assert_eq!(read.kept, vec![known, FULL, FULL], "known kept, unknown made full, SyncBefore NONE dropped");
+        assert_eq!(read.dropped, [1, 0]);
+        // Other tests may count too, so the counter is checked as at least.
+        assert!(fulled_so_far()[1] >= before[1] + 2);
+    }
+
+    #[test]
+    fn only_the_first_few_of_a_cause_are_said() {
+        assert!((1..=SAID_AT_MOST).all(to_say));
+        assert!(!to_say(SAID_AT_MOST + 1) && !to_say(u64::MAX));
+    }
 
     #[test]
     fn only_discard_or_undefined_layout_invalidates_twin_contents_at_a_barrier() {
