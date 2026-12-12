@@ -97,9 +97,26 @@ candidate however fast it was. The result is pipeline-making time; it says nothi
 frame rate, and a faster cold compile must not be quoted as a performance gain in play.
 The harness was tested only against a stand-in command, not against the game.
 
+## Tests that run on a real adapter (no game)
+
+These ignored tests need a D3D12 device and were run on the RTX 5060 (driver 32.0.16.1088):
+
+```powershell
+cargo test -p soprano-gpu --lib -- --ignored --exact copyback::readbacks::tests::readback_write_ranges_on_hardware --nocapture
+cargo test -p soprano-gpu --lib -- --ignored --exact draw::every_rebound_stride_table_lives_until_the_list_is_released
+cargo test -p soprano-gpu --lib -- --ignored --exact rr::convert::tests::conversions_on_one_list_share_the_ring_heap_until_the_list_is_released
+$env:SOPRANO_DEFER_LISTS = '0'   # the masked-wait test drives the direct list tables
+cargo test -p soprano-gpu --lib -- --ignored --exact list::wait_tests::wait32_mask_on_guest_queues --nocapture
+```
+
+They check runtime behaviour on the adapter. They are not benchmarks and not a game run. Synthetic
+CPU microbenchmarks (`heaps::tests::free_list_cost`, upstream's `benchmark_*` in `soprano-shader`)
+run in release with `--ignored --nocapture` and say nothing about frame time.
+
 ## Hardware validation checklist (RTX 5060 8 GB)
 
-Nothing here has been done. For each item record driver, build id and result.
+The PC used for development is this hardware (RTX 5060, i7-13700KF, 32 GB), but it has no game, so
+none of the items that need one has been done. Record driver, build id and result for each.
 
 - [ ] Driver 616.x: replay issue #576's start, with the shipped replacement present.
   Expect a `running away` error line and a quarantine file after it; the next start must

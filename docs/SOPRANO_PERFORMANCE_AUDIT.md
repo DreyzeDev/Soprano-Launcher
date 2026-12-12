@@ -200,6 +200,62 @@ which then corrects its entry.
   see whether the next run still runs away), which changes the replacement lifecycle and is
   proposed, not built.
 
+## Fourth pass: barriers, allocator, translation figures, real adapter
+
+**Correction to earlier text.** The development PC for this work is the target PC: i7-13700KF,
+31.8 GB, **NVIDIA GeForce RTX 5060 8 GB, driver 32.0.16.1088**. Earlier passes said no GPU was
+available; that was wrong, and the hardware-dependent tests below could have been run then.
+There is still **no game** on it, so nothing here is a frame rate or a gameplay result.
+
+- **Barriers (`barriers.rs`, read in part).** The layer passes the title's enhanced-barrier groups
+  through one call each and keeps no resource state of its own (the title's records state it);
+  `read` reuses its vectors, `dedup_globals` joins exact duplicates and collapses to one full
+  barrier. Entries with values outside the title's mappings, and groups of an unknown type or
+  size, become a **full barrier** (the card stands there). That count was a diagnostics-build
+  statistic with a premise of zero; it is now an atomic in every build with the first eight
+  occurrences logged (`barriers: ... became a full barrier (expected 0 ...)`). Whether it ever
+  fires on the title is unknown until a run reads the log. No redundant-barrier finding: the title
+  decides the barriers, and removing any would need the title's own ordering.
+- **Command allocators (`allocators.rs`).** Pooled per thread and frame, with a lease per list
+  and a reset only once every lease is back; reuse follows D3D12's rules. No finding.
+- **Free-space search (`heaps.rs`), hypothesis H3: not a bottleneck.** A heap is 128 MiB cut in
+  64 KiB steps, so at most 2,048 steps and 1,024 free pieces. The first-fit scan was extracted
+  unchanged into `FreeList` and tested against a bitmap model through 20,000 random takes and
+  give-backs, a checkerboard heap and the join on give-back. **Synthetic microbenchmark,
+  release, i7-13700KF, no GPU:** a full scan of a heap with 1,024 free pieces (a miss; the worst
+  case) 0.94 us, 512 pieces 0.45 us, 128 pieces 0.11 us; a hit at the front 1.7-2 ns; a give-back
+  into a heap growing to 1,024 pieces 93 ns. Even with every heap at its worst the scan under the
+  pool lock is microseconds; the allocator is unchanged.
+- **Texture heaps (`texheap.rs`).** D3D12 Memory Allocator pools, 64 MiB top blocks and 32 MiB
+  under a 10 GiB budget (so on this 8 GB card), small textures on 4 KiB placement, and a heap is
+  made only while the budget allows (`cardmem::may_grow`). The stated reason is measured
+  upstream (171,774 committed textures in 150 s at 0.31 ms each). No finding.
+- **Shader translation (`soprano-shader`), synthetic.** Upstream's ignored benchmarks, run in
+  release on this CPU on constructed shaders: decode plus IR build of a 2,000-instruction shader
+  0.89 ms; build, optimise, usage and write of a complex module about 0.17 ms; a 400-step large
+  shader (lower, optimise, write, hash) about 0.8 ms; container hashing 5.2x faster than the
+  old code. These are per-shader figures on invented input; the real figure is
+  `translating_s` in the drain line of a real run. Translation is not shown to be the cost that
+  matters; the driver's compile of the pipelines is expected to be.
+- **Settings contract.** The launcher includes the runtime's `settings.rs` by path
+  (`#[path]`), so the two cannot disagree on a key, a choice or an env name; a test asserts every
+  launch key is a managed variable. No finding.
+- **Hardware tests on the RTX 5060** (the ignored tests that need a D3D12 adapter, run one by
+  one): `readback_write_ranges_on_hardware`, `every_rebound_stride_table_lives_until_the_list_is_released`
+  and `conversions_on_one_list_share_the_ring_heap_until_the_list_is_released` **pass**.
+  `wait32_mask_on_guest_queues` failed by default and **passes with `SOPRANO_DEFER_LISTS=0`**:
+  the test builds direct-table guest lists and asserts a host list, and a deferred list (the
+  default) has none until it is replayed, so its `defer_write` helper writes at once. That is a
+  test fixture assumption, not a runtime fault; the ignore reason and the assertion now say so.
+  **Gap:** the masked value wait is not tested through the deferred path, which is the path
+  players run.
+- **Compile-time probe (not built).** The #576 replacement's HLSL is in the repository
+  (`shaders/replace/191ecaed66eea3b1.compute.hlsl`) but no `.dxil` is built here (DXC is not on
+  `PATH`), and the reporter's driver is 616.92 against 610.88 here. A probe that creates each
+  replacement's pipeline under a job-object memory limit and reports time and peak commit would
+  measure all 182 replacements on this driver. A runaway on a 32 GB PC could freeze it, so it
+  must hard-limit commit first. Proposed, not done.
+
 ## DirectStorage zlib failures (issues #551, #559)
 
 Two reporters see `request failed: zlib ... hr=0x8007000d` on a valid stream, followed by
@@ -219,6 +275,17 @@ What the source and tests establish:
   i5-12600K and a Core Ultra 9 285K.
 - That leaves the **bytes the request read** (offset, size, the reader handle) and the
   decoder on those CPUs. Nothing in the source distinguishes them.
+
+**Concurrency observation (hypothesis, not a finding).** A decode in `execute` writes straight into
+the title's memory (`into_destination`, then `unpack(.., out)`), after `kernel_write_begins` opened
+the guarded blocks and let go of the guard lock. The layer's own writers to title memory
+(`our_write`) hold the guard lock from the opening until the bytes are in, for a stated reason
+(another thread re-guarding blocks between the two). DEFLATE back-references read the output it
+has written, so a destination that changed under the decoder would show as a failed Adler-32,
+which libdeflate reports as bad data. That would fit a stream that decodes elsewhere, and would
+not be a property of the stream or the decoder. Nothing here shows it happens. The failure line's
+verdict now separates it: "the same bytes decode in scratch memory" while the request failed in
+the destination.
 
 Done: when a zlib request fails, the log now has a `zlib failure detail` line: backend,
 source length, first and last eight bytes, BLAKE3 prefix, what libdeflate and zlib-rs each
@@ -270,5 +337,7 @@ offset; nothing in them explains wrong bytes. Needs a reproduction with the new 
 | `cargo test -p soprano-hle` | 107 passed, 2 ignored |
 | `scripts/compare-workers.ps1` against a stand-in command | passing and failing runs recorded correctly (synthetic; the game was not run) |
 | `cargo clippy -p soprano-gpu -p soprano --all-targets` | no warnings in changed code (older warnings exist elsewhere) |
-| Real NVIDIA hardware | **not run** |
-| Real game | **not run** |
+| Hardware tests on the RTX 5060 (D3D12 adapter, no game) | 3 ignored tests pass; `wait32_mask_on_guest_queues` passes with `SOPRANO_DEFER_LISTS=0` and fails by default for a test-fixture reason (see above) |
+| `heaps::tests::free_list_cost` (ignored, synthetic, release) | figures above |
+| Upstream translation benchmarks (ignored, synthetic, release) | figures above |
+| Real game | **not run** (no game on this PC) |

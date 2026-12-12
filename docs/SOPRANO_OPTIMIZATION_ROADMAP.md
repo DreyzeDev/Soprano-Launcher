@@ -23,6 +23,12 @@ moves from "measure" to "change" only when a run shows the effect
 8. Settle waits and the pipeline drain summary logged at info level and read by
    `bench-report`; the DirectStorage failure line also re-reads the source.
 
+9. Title barriers made full barriers are counted in every build and logged (audit, fourth pass).
+10. The free-piece list of the placed-buffer heaps is a tested type; its scan was measured
+    (synthetic) and left unchanged.
+11. The zlib failure line ends in a verdict; the masked-wait hardware test states its real
+    requirement. Hardware tests of the D3D12 set ran on the RTX 5060.
+
 ## Next, by impact
 
 | Priority | Item | Why | Gate before changing code |
@@ -35,6 +41,8 @@ moves from "measure" to "change" only when a run shows the effect
 | 5b | Reproduce #551/#559 with the `zlib failure detail` line; then fix the read path or the decoder dispatch | Crashes at a fixed place for at least two users | A log containing the line, and the CPU model |
 | 5c | A `--features diagnostics` run with `SOPRANO_CARD_TIMES` at a known route: read the `WHY_UNTOLD` counts (H1), settle reasons, free-piece counts of `heaps.rs` (H3) | The only way to learn whether queue overlap or allocator scans cost anything | A measurement build; not a game-play benchmark |
 | 5d | Bisecting per-stage quarantine across runs | A graphics pipeline with two replaced stages quarantines both | Design review of the replacement lifecycle; a hardware repro of a graphics-stage runaway |
+| 5e | A compile-time probe: create each replacement's pipeline under a job-object commit limit and report time and peak commit, on this driver; needs DXC to build the `.dxil` | The only way to find another #576-class shader before a player does, and to test the guard on real hardware | A hard memory limit before the first run; never unlimited |
+| 5f | A hardware test of the masked value wait through the deferred list path | The default path is untested on hardware; the existing test drives the direct tables | Writing the test against `list/thin.rs`'s tables |
 | 6 | Audit the unread subsystems: queues and fences, residency and VRAM budget on 8 GB, DirectStorage (#551, #559), shader translation CPU cost | Not inspected so far; most likely sources of frame-time wins | A frame-time capture that points at one of them (F9 panel, `SOPRANO_CARD_TIMES`) |
 | 7 | Hash the executable off the start-up path or with `mmap`+`rayon` (C6) | Saves roughly the executable's size divided by hash speed per start | Time `identity_now` on a release build first |
 
