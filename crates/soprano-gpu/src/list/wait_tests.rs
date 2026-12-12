@@ -331,3 +331,39 @@ fn masks_the_observed_word_only() {
     };
     assert!(zero_reference.holds_for(u64::MAX));
 }
+
+/// Synthetic cost of `waited` (a lookup made by every bottom-of-pipe value
+/// write of every recording thread): `cargo test --release -p soprano-gpu
+/// waited_lookup_cost -- --ignored --nocapture`. No GPU, no title.
+#[test]
+#[ignore = "benchmark"]
+fn waited_lookup_cost() {
+    const CALLS: u64 = 2_000_000;
+    // The title names a few dozen fence slots; the writes are mostly into them.
+    let named: Vec<u64> = (0..48).map(|i| 0x7000_0000 + i * 64).collect();
+    for &address in &named {
+        super::waited_at(&super::ValueWait { address, comparison: 3, reference: 1, mask: None });
+    }
+    for threads in [1usize, 2, 6, 12] {
+        let begun = Instant::now();
+        std::thread::scope(|scope| {
+            for t in 0..threads {
+                let named = &named;
+                scope.spawn(move || {
+                    let mut hits = 0u64;
+                    for i in 0..CALLS {
+                        let address = if i % 4 == 0 { 0x9000_0000 + i * 8 } else { named[(i as usize + t) % named.len()] };
+                        hits += u64::from(super::waited(address, 4));
+                    }
+                    std::hint::black_box(hits);
+                });
+            }
+        });
+        let took = begun.elapsed();
+        println!(
+            "waited(): {threads:>2} threads, {:.1} ns per call per thread ({} calls each)",
+            took.as_nanos() as f64 / CALLS as f64,
+            CALLS
+        );
+    }
+}

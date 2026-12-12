@@ -480,7 +480,7 @@ fn cut(this: This, wait: ValueWait) {
 /// slot is named by the first frame's waits; a write into a slot no wait
 /// has named yet counts when its flight has run, later than its place,
 /// never earlier.
-static WAITED: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+static WAITED: wordset::WordSet = wordset::WordSet::new();
 
 /// Notes the memory `wait` reads ([`WAITED`]).
 fn waited_at(wait: &ValueWait) {
@@ -488,21 +488,16 @@ fn waited_at(wait: &ValueWait) {
     if address == 0 {
         return;
     }
-    let mut waited = WAITED.lock().unwrap_or_else(|e| e.into_inner());
-    let words = waited.get_or_insert_with(Default::default);
     for word in (address as u64 & !7..address as u64 + bytes as u64).step_by(8) {
-        words.insert(word);
+        WAITED.insert(word);
     }
 }
 
 /// Whether a value wait has named any of the `bytes` at `address`
-/// ([`WAITED`]).
+/// ([`WAITED`]). Takes no lock: every recording thread asks at every value
+/// write.
 fn waited(address: u64, bytes: usize) -> bool {
-    let waited = WAITED.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(words) = waited.as_ref() else {
-        return false;
-    };
-    (address & !7..address + bytes as u64).step_by(8).any(|word| words.contains(&word))
+    (address & !7..address + bytes as u64).step_by(8).any(|word| WAITED.contains(word))
 }
 
 /// A bottom-of-pipe value write into memory a value wait has named
@@ -2917,6 +2912,7 @@ static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 mod thin;
+mod wordset;
 
 /// Whether list calls are written down and translated by threads of ours
 /// (`SOPRANO_DEFER_LISTS=1`/`auto`).
