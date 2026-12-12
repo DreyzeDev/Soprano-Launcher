@@ -114,6 +114,7 @@ fn fulled(cause: usize, what: impl FnOnce() -> String) {
 }
 
 /// The [`FULL`] barriers made so far, by cause (group, values).
+#[cfg(test)]
 pub(crate) fn fulled_so_far() -> [u64; 2] {
     FULLED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
 }
