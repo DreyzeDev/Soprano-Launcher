@@ -1309,8 +1309,26 @@ fn inflate_failed(request: &Request, hr: HRESULT, source: &[u8], out_len: usize)
     } else {
         "not read again (a memory source, or its length differs from the request's)".to_owned()
     };
-    tracing::warn!("dstorage: zlib failure detail: {} reread={reread}", diagnose_zlib(source, out_len));
+    let line = diagnose_zlib(source, out_len);
+    let verdict = verdict(&line, &reread);
+    tracing::warn!("dstorage: zlib failure detail: {line} reread={reread} verdict={verdict}");
     fail(request, hr, "zlib")
+}
+
+/// What the facts of a failure point at, read from the line [`diagnose_zlib`] made and the re-read's note
+/// ([`reread_note`]). The request failed in the destination (the title's memory, written in place by the
+/// decoder); the line's decodes ran in scratch memory. A hint to read the log by, not a proof.
+fn verdict(line: &str, reread: &str) -> &'static str {
+    let ok = |decoder: &str| line.contains(&format!("{decoder}=Ok("));
+    if reread.starts_with("DIFFERENT") || reread.starts_with("failed") {
+        "the source read was not stable: the bytes or the read are the suspect"
+    } else if ok("libdeflate") != ok("zlib_rs") {
+        "the two decoders disagree on the same bytes: a decoder is the suspect"
+    } else if ok("libdeflate") {
+        "the same bytes decode in scratch memory: the decode into the destination, a concurrent writer of title memory or a transient fault, is the suspect"
+    } else {
+        "both decoders refuse the bytes read, and a second read gave the same: the file's bytes, the offset or the sizes are the suspect"
+    }
 }
 
 /// Whether the bytes read a second time are the first's: `identical`, the first byte that differs, or
@@ -1599,6 +1617,28 @@ mod queue_tests {
         let (done, rc) = zlib_rs::compress_slice(&mut buf, data, zlib_rs::DeflateConfig::default());
         assert_eq!(rc, zlib_rs::ReturnCode::Ok);
         done.to_vec()
+    }
+
+    #[test]
+    fn the_verdict_follows_from_the_decodes_and_the_second_read() {
+        let both_ok = "libdeflate=Ok(10) zlib_rs=Ok(10)";
+        let both_err = "libdeflate=Err(Error(1)) zlib_rs=Err(DataError)";
+        assert!(verdict(both_ok, "identical").contains("destination"));
+        assert!(verdict(both_err, "identical").contains("file's bytes"));
+        assert!(verdict("libdeflate=Err(Error(1)) zlib_rs=Ok(10)", "identical").contains("disagree"));
+        assert!(verdict("libdeflate=Ok(10) zlib_rs=Err(DataError)", "identical").contains("disagree"));
+        // An unstable read outranks the decoders, whichever way they went.
+        assert!(verdict(both_ok, "DIFFERENT (first difference at byte 1 of 5)").contains("not stable"));
+        assert!(verdict(both_err, "failed (0x00000026)").contains("not stable"));
+        // On a real stream damaged in the middle, the line and the verdict agree: both refuse.
+        let data: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+        let mut bad = zlib_stream(&data);
+        let middle = bad.len() / 2;
+        bad[middle] ^= 0x40;
+        let line = diagnose_zlib(&bad, data.len());
+        assert!(verdict(&line, "identical").contains("file's bytes"), "{line}");
+        let good = diagnose_zlib(&zlib_stream(&data), data.len());
+        assert!(verdict(&good, "identical").contains("destination"), "{good}");
     }
 
     #[test]
