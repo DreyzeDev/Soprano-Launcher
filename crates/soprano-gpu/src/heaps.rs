@@ -87,19 +87,66 @@ impl Kind {
     }
 }
 
+/// The free pieces of one heap: offset to length, none touching another, and their bytes. No device in it, so
+/// its rules (first fit, joining with the neighbours on a give-back) are tested alone.
+#[derive(Default)]
+struct FreeList {
+    pieces: BTreeMap<u64, u64>,
+    bytes: u64,
+}
+
+impl FreeList {
+    /// A heap of `total` bytes of which the first `taken` are taken.
+    fn after_first(total: u64, taken: u64) -> FreeList {
+        let mut pieces = BTreeMap::new();
+        if total > taken {
+            pieces.insert(taken, total - taken);
+        }
+        FreeList { pieces, bytes: total - taken }
+    }
+
+    /// The first free piece, by offset, of `len` bytes or more: its offset and length.
+    fn first_fit(&self, len: u64) -> Option<(u64, u64)> {
+        self.pieces.iter().find(|&(_, &n)| n >= len).map(|(&at, &n)| (at, n))
+    }
+
+    /// Takes `len` bytes from the front of the free piece `(at, n)` that [`FreeList::first_fit`] gave.
+    fn carve(&mut self, at: u64, n: u64, len: u64) {
+        self.pieces.remove(&at);
+        if n > len {
+            self.pieces.insert(at + len, n - len);
+        }
+        self.bytes -= len;
+    }
+
+    /// A piece free again, joined with the free pieces beside it.
+    fn give_back(&mut self, mut at: u64, mut len: u64) {
+        self.bytes += len;
+        if let Some((&before, &n)) = self.pieces.range(..at).next_back()
+            && before + n == at
+        {
+            self.pieces.remove(&before);
+            at = before;
+            len += n;
+        }
+        if let Some(&n) = self.pieces.get(&(at + len)) {
+            self.pieces.remove(&(at + len));
+            len += n;
+        }
+        self.pieces.insert(at, len);
+    }
+}
+
 struct Heap {
     heap: ID3D12Heap,
-    /// Free pieces: offset to length, none touching another.
-    free: BTreeMap<u64, u64>,
-    /// Their bytes.
-    free_bytes: u64,
+    free: FreeList,
     /// When a DEFAULT heap became completely free, cleared on reuse.
     empty_since: Option<u64>,
 }
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free_bytes == HEAP
+        self.free.bytes == HEAP
     }
 }
 
@@ -152,18 +199,14 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             .enumerate()
             .filter_map(|(i, h)| {
                 let h = h.as_ref()?;
-                let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
-                Some((h.free_bytes, i, at, n))
+                let (at, n) = h.free.first_fit(len)?;
+                Some((h.free.bytes, i, at, n))
             })
             .min_by_key(|&(free, ..)| free);
         if let Some((_, i, at, n)) = fullest
             && let Some(h) = pool.heaps[i].as_mut()
         {
-            h.free.remove(&at);
-            if n > len {
-                h.free.insert(at + len, n - len);
-            }
-            h.free_bytes -= len;
+            h.free.carve(at, n, len);
             h.empty_since = None;
             return Some((h.heap.clone(), i, at));
         }
@@ -202,11 +245,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     crate::made::at("heap of placed buffers", HEAP);
     crate::hostmem::heap_of_pieces(kind.place(), HEAP);
     crate::host::name(&heap, || "a heap of placed buffers".into());
-    let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
-    }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len, empty_since: None };
+    let made = Heap { heap: heap.clone(), free: FreeList::after_first(HEAP, len), empty_since: None };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -231,24 +270,12 @@ fn give(kind: Kind, heap: usize, at: u64, len: u64) {
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
-fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
+fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
     let released = {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
-        h.free_bytes += len;
-        if let Some((&before, &n)) = h.free.range(..at).next_back()
-            && before + n == at
-        {
-            h.free.remove(&before);
-            at = before;
-            len += n;
-        }
-        if let Some(&n) = h.free.get(&(at + len)) {
-            h.free.remove(&(at + len));
-            len += n;
-        }
-        h.free.insert(at, len);
+        h.free.give_back(at, len);
         if !h.empty() {
             return;
         }
@@ -297,6 +324,166 @@ pub(crate) fn trim_idle_card_spare() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bitmap of the heap's 64 KiB steps as the reference: `true` is taken.
+    struct Model(Vec<bool>);
+
+    impl Model {
+        fn new() -> Model {
+            Model(vec![false; (HEAP / STEP) as usize])
+        }
+        fn mark(&mut self, at: u64, len: u64, taken: bool) {
+            for step in (at / STEP)..((at + len) / STEP) {
+                assert_ne!(self.0[step as usize], taken, "step {step} {} twice", if taken { "taken" } else { "freed" });
+                self.0[step as usize] = taken;
+            }
+        }
+        /// The free extents as the list should hold them: maximal runs of free steps.
+        fn free_extents(&self) -> Vec<(u64, u64)> {
+            let mut out: Vec<(u64, u64)> = Vec::new();
+            for (i, &taken) in self.0.iter().enumerate() {
+                if taken {
+                    continue;
+                }
+                let at = i as u64 * STEP;
+                match out.last_mut() {
+                    Some(last) if last.0 + last.1 == at => last.1 += STEP,
+                    _ => out.push((at, STEP)),
+                }
+            }
+            out
+        }
+    }
+
+    struct Xorshift(u64);
+    impl Xorshift {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    fn check(list: &FreeList, model: &Model) {
+        let extents: Vec<(u64, u64)> = list.pieces.iter().map(|(&a, &n)| (a, n)).collect();
+        assert_eq!(extents, model.free_extents(), "the list is the model's maximal free runs (so none touch)");
+        assert_eq!(list.bytes, extents.iter().map(|e| e.1).sum::<u64>(), "the byte count follows the pieces");
+    }
+
+    #[test]
+    fn a_first_piece_taken_leaves_the_rest_and_a_give_back_joins_both_sides() {
+        let mut list = FreeList::after_first(HEAP, 4 * STEP);
+        assert_eq!(list.bytes, HEAP - 4 * STEP);
+        assert_eq!(list.first_fit(STEP), Some((4 * STEP, HEAP - 4 * STEP)));
+        assert_eq!(list.first_fit(HEAP), None);
+        let (at, n) = list.first_fit(2 * STEP).unwrap();
+        list.carve(at, n, 2 * STEP);
+        assert_eq!(list.pieces.iter().map(|(&a, &n)| (a, n)).collect::<Vec<_>>(), [(6 * STEP, HEAP - 6 * STEP)]);
+        // Giving the first piece back leaves a hole before the free run, then the middle joins all three.
+        list.give_back(0, 2 * STEP);
+        assert_eq!(list.pieces.len(), 2);
+        list.give_back(2 * STEP, 2 * STEP);
+        assert_eq!(list.pieces.len(), 2, "the piece at 4..6 steps is still taken");
+        list.give_back(4 * STEP, 2 * STEP);
+        assert_eq!(list.pieces.iter().map(|(&a, &n)| (a, n)).collect::<Vec<_>>(), [(0, HEAP)]);
+        assert_eq!(list.bytes, HEAP);
+    }
+
+    #[test]
+    fn the_list_matches_a_bitmap_through_random_takes_and_give_backs() {
+        let mut rng = Xorshift(0x1234_5678_9ABC_DEF1);
+        let (mut list, mut model) = (FreeList::after_first(HEAP, 0), Model::new());
+        let mut live: Vec<(u64, u64)> = Vec::new();
+        for round in 0..20_000 {
+            let take = live.is_empty() || (rng.next() % 100 < 55 && list.bytes >= STEP);
+            if take {
+                // Mostly small buffers, now and then a big one, as a frame's buffers are.
+                let steps = if rng.next() % 16 == 0 { 1 + rng.next() % 256 } else { 1 + rng.next() % 6 };
+                let len = steps * STEP;
+                match list.first_fit(len) {
+                    Some((at, n)) => {
+                        list.carve(at, n, len);
+                        model.mark(at, len, true);
+                        live.push((at, len));
+                    }
+                    None => assert!(model.free_extents().iter().all(|e| e.1 < len), "no fit was refused wrongly"),
+                }
+            } else {
+                let (at, len) = live.swap_remove((rng.next() % live.len() as u64) as usize);
+                list.give_back(at, len);
+                model.mark(at, len, false);
+            }
+            if round % 97 == 0 {
+                check(&list, &model);
+            }
+        }
+        check(&list, &model);
+        for (at, len) in live.drain(..) {
+            list.give_back(at, len);
+            model.mark(at, len, false);
+        }
+        check(&list, &model);
+        assert_eq!(list.pieces.len(), 1, "everything given back is one piece again");
+        assert_eq!(list.bytes, HEAP);
+    }
+
+    #[test]
+    fn a_checkerboard_heap_refuses_what_only_a_contiguous_run_could_hold() {
+        // Every other step free: HEAP / STEP / 2 pieces of one step, none able to hold two.
+        let steps = HEAP / STEP;
+        let mut list = FreeList::after_first(HEAP, 0);
+        let (at, n) = list.first_fit(HEAP).unwrap();
+        list.carve(at, n, HEAP);
+        for i in (0..steps).step_by(2) {
+            list.give_back(i * STEP, STEP);
+        }
+        assert_eq!(list.pieces.len() as u64, steps / 2);
+        assert_eq!(list.bytes, HEAP / 2);
+        assert_eq!(list.first_fit(2 * STEP), None, "half the heap is free and none of it holds two steps");
+        assert_eq!(list.first_fit(STEP), Some((0, STEP)));
+    }
+
+    /// Synthetic microbenchmark of the free list alone, no device and no lock: the cost of one first-fit
+    /// choice by how many free pieces a heap holds, and of a give-back. It says nothing about a frame's time.
+    /// `cargo test -p soprano-gpu --lib --release heaps::tests::free_list_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "synthetic microbenchmark; prints figures"]
+    fn free_list_cost() {
+        let steps = HEAP / STEP;
+        for pieces in [1u64, 16, 128, 512, steps / 2] {
+            // `pieces` one-step free pieces spread over the heap, the rest taken: the worst case for a wide request.
+            let mut list = FreeList::after_first(HEAP, 0);
+            let (at, n) = list.first_fit(HEAP).unwrap();
+            list.carve(at, n, HEAP);
+            for k in 0..pieces {
+                list.give_back(k * (steps / pieces) * STEP, STEP);
+            }
+            let tries = 20_000u32;
+            let began = std::time::Instant::now();
+            let mut found = 0u32;
+            for _ in 0..tries {
+                // A request no piece holds scans every piece; one step is found at the first.
+                found += u32::from(std::hint::black_box(&list).first_fit(2 * STEP).is_some());
+            }
+            let scan_ns = began.elapsed().as_nanos() as f64 / f64::from(tries);
+            let began = std::time::Instant::now();
+            for _ in 0..tries {
+                std::hint::black_box(list.first_fit(STEP));
+            }
+            let hit_ns = began.elapsed().as_nanos() as f64 / f64::from(tries);
+            println!("free pieces {pieces:5}: first fit of a miss (full scan) {scan_ns:9.1} ns, of a hit at the front {hit_ns:7.1} ns (found {found})");
+        }
+        // Give-backs into a heap of many pieces: a tree, so the cost grows slowly.
+        let mut list = FreeList::after_first(HEAP, 0);
+        let (at, n) = list.first_fit(HEAP).unwrap();
+        list.carve(at, n, HEAP);
+        let began = std::time::Instant::now();
+        for i in 0..steps / 2 {
+            list.give_back(i * 2 * STEP, STEP);
+        }
+        println!("{} give-backs into a heap growing to {} pieces: {:.1} ns each", steps / 2, list.pieces.len(), began.elapsed().as_nanos() as f64 / (steps / 2) as f64);
+    }
 
     #[test]
     fn trim_requires_a_continuously_empty_spare() {
